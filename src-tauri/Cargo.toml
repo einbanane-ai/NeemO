@@ -1,0 +1,31 @@
+[package]
+name = "neemo"
+version = "0.1.0"
+description = "NeemO (Neemonik Orchestration) — offline voice-to-text, no telemetry, no cloud"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "neemo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-mic-recorder = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+anyhow = "1"
+whisper-rs = { version = "0.13", features = ["metal", "raw-api"] }
+symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
+rubato = "0.16"
+hound = "3"
+tempfile = "3"
+base64 = "0.22"
+tokio = { version = "1", features = ["full"] }
+libc = "0.2"
