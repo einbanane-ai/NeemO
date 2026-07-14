@@ -16,12 +16,23 @@ const OOM_RETRY_THRESHOLD: usize = 5;
 // backend it lands on (unified memory) — checked up front so we skip the
 // GPU attempt (which needs additional Metal compute-buffer memory on top of
 // the model itself) when there isn't room for it to realistically succeed.
-const MIN_FREE_MB_FOR_GPU: u64 = 5500;
 // Memory pressure from something else on the system can develop mid-run, not
 // just at the start — a brief pause-and-retry on GPU recovers that common
 // transient case without abandoning GPU for the whole call.
 const GPU_RETRY_ATTEMPTS: usize = 2;
 const GPU_RETRY_DELAY_MS: u64 = 2000;
+
+#[derive(Clone, Copy)]
+pub struct CompletionOptions {
+    pub context_size: usize,
+    pub max_tokens: usize,
+}
+
+impl Default for CompletionOptions {
+    fn default() -> Self {
+        Self { context_size: 8192, max_tokens: 4096 }
+    }
+}
 
 enum RunOutcome {
     Completed(String),
@@ -38,7 +49,10 @@ fn spawn_llama_completion(
     system_prompt: &str,
     user_prompt: &str,
     ngl: &str,
+    options: CompletionOptions,
 ) -> Result<std::process::Child> {
+    let max_tokens = options.max_tokens.to_string();
+    let context_size = options.context_size.to_string();
     Command::new(llama_bin)
         .args([
             "-m",
@@ -48,7 +62,7 @@ fn spawn_llama_completion(
             "-p",
             user_prompt,
             "-n",
-            "4096",
+            &max_tokens,
             "--temp",
             "0.1",
             "--top-p",
@@ -63,7 +77,7 @@ fn spawn_llama_completion(
             // recordings can still exceed this and should eventually be
             // chunked rather than sent in a single completion call.
             "-c",
-            "16384",
+            &context_size,
             "-ngl",
             ngl,
         ])
@@ -84,10 +98,13 @@ fn run_once(
     system_prompt: &str,
     user_prompt: &str,
     ngl: &str,
+    options: CompletionOptions,
     pid_store: &Arc<Mutex<Option<u32>>>,
     on_token: &impl Fn(&str),
+    on_phase: &impl Fn(&str),
 ) -> Result<RunOutcome> {
-    let mut child = spawn_llama_completion(llama_bin, model_path, system_prompt, user_prompt, ngl)?;
+    on_phase("loading");
+    let mut child = spawn_llama_completion(llama_bin, model_path, system_prompt, user_prompt, ngl, options)?;
     let pid = child.id();
     *pid_store.lock().unwrap() = Some(pid);
 
@@ -130,15 +147,25 @@ fn run_once(
     let mut stdout = child.stdout.take().unwrap();
     let mut full_output = String::new();
     let mut buf = [0u8; 64];
+    let mut processing_reported = false;
+    let mut generating_reported = false;
 
     loop {
         match stdout.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                if !processing_reported {
+                    on_phase("processing");
+                    processing_reported = true;
+                }
                 let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
                 let prev_len = full_output.len();
                 full_output.push_str(&chunk);
                 if full_output.len() > echo_prefix.len() {
+                    if !generating_reported {
+                        on_phase("generating");
+                        generating_reported = true;
+                    }
                     let reply_start = prev_len.max(echo_prefix.len());
                     on_token(&full_output[reply_start..]);
                 }
@@ -200,12 +227,24 @@ pub fn complete(
     system_prompt: &str,
     user_prompt: &str,
     pid_store: Arc<Mutex<Option<u32>>>,
+    options: CompletionOptions,
     on_token: impl Fn(&str),
+    on_phase: impl Fn(&str),
 ) -> Result<String> {
-    let attempt_gpu = crate::sysinfo::free_memory_mb().is_none_or(|mb| mb >= MIN_FREE_MB_FOR_GPU);
-    if !attempt_gpu {
+    // Qwen2.5-7B has 28 transformer layers. Offload as many as current
+    // reclaimable memory comfortably permits instead of the old 99-or-0
+    // switch, which unnecessarily made medium-memory runs entirely CPU-bound.
+    let available_mb = crate::sysinfo::available_memory_mb().unwrap_or(0);
+    let gpu_layers = match available_mb {
+        mb if mb >= 8_000 => 99,
+        mb if mb >= 6_500 => 22,
+        mb if mb >= 5_000 => 14,
+        mb if mb >= 3_500 => 6,
+        _ => 0,
+    };
+    if gpu_layers == 0 {
         eprintln!("Low free memory detected, skipping GPU attempt for llama-completion, going straight to CPU…");
-        return match run_once(llama_bin, model_path, system_prompt, user_prompt, "0", &pid_store, &on_token)? {
+        return match run_once(llama_bin, model_path, system_prompt, user_prompt, "0", options, &pid_store, &on_token, &on_phase)? {
             RunOutcome::Completed(text) => Ok(text),
             RunOutcome::Failed(reason) => Err(anyhow!(
                 "needs-restart: llama-completion failed on CPU ({reason}). This usually clears up after restarting NeemO."
@@ -214,8 +253,9 @@ pub fn complete(
     }
 
     let mut last_gpu_reason = String::new();
+    let gpu_layers = gpu_layers.to_string();
     for attempt in 1..=GPU_RETRY_ATTEMPTS {
-        match run_once(llama_bin, model_path, system_prompt, user_prompt, "99", &pid_store, &on_token)? {
+        match run_once(llama_bin, model_path, system_prompt, user_prompt, &gpu_layers, options, &pid_store, &on_token, &on_phase)? {
             RunOutcome::Completed(text) => return Ok(text),
             RunOutcome::Failed(reason) => {
                 eprintln!("llama-completion GPU attempt failed (attempt {attempt}/{GPU_RETRY_ATTEMPTS}): {reason}");
@@ -228,7 +268,7 @@ pub fn complete(
     }
 
     eprintln!("llama-completion GPU attempt failed after {GPU_RETRY_ATTEMPTS} attempts, falling back to CPU…");
-    match run_once(llama_bin, model_path, system_prompt, user_prompt, "0", &pid_store, &on_token)? {
+    match run_once(llama_bin, model_path, system_prompt, user_prompt, "0", options, &pid_store, &on_token, &on_phase)? {
         RunOutcome::Completed(text) => Ok(text),
         RunOutcome::Failed(reason2) => Err(anyhow!(
             "needs-restart: llama-completion failed on both GPU ({last_gpu_reason}) and CPU ({reason2}). This usually clears up after restarting NeemO."

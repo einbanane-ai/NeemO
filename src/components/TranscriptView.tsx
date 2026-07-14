@@ -244,6 +244,9 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
               ) : (
                 <input
                   autoFocus
+                  // Pre-select the whole word so typing replaces it outright
+                  // instead of forcing letter-by-letter deletion first.
+                  onFocus={(e) => e.currentTarget.select()}
                   value={correction}
                   onChange={(e) => setCorrection(e.target.value)}
                   onKeyDown={(e) => {

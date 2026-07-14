@@ -41,3 +41,26 @@ pub fn free_memory_mb() -> Option<u64> {
 
     Some((free + speculative + purgeable) * page_size_bytes / (1024 * 1024))
 }
+
+/// Memory macOS can reclaim for a large model without swapping heavily.
+/// Unlike `free_memory_mb`, this includes inactive file-backed pages. It is
+/// appropriate for choosing a *partial* LLM offload, not for all-or-nothing
+/// Metal allocations where a stricter safety margin is useful.
+pub fn available_memory_mb() -> Option<u64> {
+    let output = std::process::Command::new("vm_stat").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let page_size_bytes: u64 = text
+        .lines().next()?.split("page size of ").nth(1)?
+        .split(' ').next()?.parse().ok()?;
+    let pages = |label: &str| -> u64 {
+        text.lines().find(|line| line.starts_with(label))
+            .and_then(|line| line.split(':').nth(1))
+            .and_then(|value| value.trim().trim_end_matches('.').parse().ok())
+            .unwrap_or(0)
+    };
+    let reclaimable = pages("Pages free:")
+        + pages("Pages inactive:")
+        + pages("Pages speculative:")
+        + pages("Pages purgeable:");
+    Some(reclaimable * page_size_bytes / (1024 * 1024))
+}

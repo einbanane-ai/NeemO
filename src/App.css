@@ -124,9 +124,7 @@ body {
 .app-title { font-size: 18px; font-weight: 700; letter-spacing: -0.3px; }
 
 .content-area {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: minmax(0, 1fr);
+  display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -140,6 +138,7 @@ body {
    roles across an outer (scroll-only) and inner (flex-only) element fixes
    it. Do not recombine these into a single flex+overflow-auto element. */
 .left-panel {
+  flex: 1;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
@@ -151,12 +150,17 @@ body {
   padding: 20px;
 }
 
-.right-panel {
-  width: 360px;
+/* Docked side panels — conversations left, glossary right; both can be
+   open at the same time. Sized so two open panels still leave the main
+   column usable on a laptop window. */
+.side-panel {
+  width: clamp(280px, 28vw, 360px);
+  flex-shrink: 0;
   min-height: 0;
-  border-left: 1px solid var(--border);
   overflow-y: auto;
 }
+.side-panel-left { border-right: 1px solid var(--border); }
+.side-panel-right { border-left: 1px solid var(--border); }
 
 .scroll-hint-btn {
   position: sticky;

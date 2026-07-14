@@ -83,6 +83,19 @@ pub fn open(db_path: &Path) -> Result<Connection> {
             answer         TEXT NOT NULL,
             citations_json TEXT NOT NULL,
             created_at     TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS meeting_chunks (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id  INTEGER NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            text        TEXT NOT NULL,
+            embedding   BLOB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_meeting_chunks_meeting
+            ON meeting_chunks(meeting_id);
+        CREATE TABLE IF NOT EXISTS dismissed_recordings (
+            audio_path   TEXT PRIMARY KEY,
+            dismissed_at TEXT NOT NULL
         );",
     )?;
     migrate(&conn)?;
@@ -187,17 +200,16 @@ pub fn save_meeting(
     uncertain_count: i64,
     word_count: i64,
     confidence_pct: f64,
-    embedding: Option<&[u8]>,
     summary: Option<&str>,
     action_items: Option<&str>,
 ) -> Result<MeetingRecord> {
     conn.execute(
         "INSERT INTO meetings
-            (label, created_at, audio_path, raw_text, cleaned_text, uncertain_count, word_count, confidence_pct, embedding, summary, action_items)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            (label, created_at, audio_path, raw_text, cleaned_text, uncertain_count, word_count, confidence_pct, summary, action_items)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             label, created_at, audio_path, raw_text, cleaned_text,
-            uncertain_count, word_count, confidence_pct, embedding, summary, action_items
+            uncertain_count, word_count, confidence_pct, summary, action_items
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -267,16 +279,71 @@ pub fn rename_meeting(conn: &Connection, id: i64, label: &str) -> Result<()> {
 }
 
 pub fn delete_meeting(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM meeting_chunks WHERE meeting_id=?1", params![id])?;
     conn.execute("DELETE FROM meetings WHERE id=?1", params![id])?;
     Ok(())
 }
 
-/// Lightweight fetch for the brute-force similarity scan — avoids pulling
-/// raw_text/cleaned_text for every row just to compute similarity scores.
-pub fn get_all_embeddings(conn: &Connection) -> Result<Vec<(i64, Vec<u8>)>> {
-    let mut stmt = conn.prepare("SELECT id, embedding FROM meetings WHERE embedding IS NOT NULL")?;
+/// Replaces a meeting's chunk index with `chunks` (in document order).
+/// Idempotent: re-indexing a meeting first drops its old chunks, so a
+/// backfill retry never duplicates rows.
+pub fn replace_meeting_chunks(
+    conn: &Connection,
+    meeting_id: i64,
+    chunks: &[(String, Vec<u8>)],
+) -> Result<()> {
+    conn.execute("DELETE FROM meeting_chunks WHERE meeting_id=?1", params![meeting_id])?;
+    let mut stmt = conn.prepare(
+        "INSERT INTO meeting_chunks (meeting_id, chunk_index, text, embedding)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (i, (text, embedding)) in chunks.iter().enumerate() {
+        stmt.execute(params![meeting_id, i as i64, text, embedding])?;
+    }
+    Ok(())
+}
+
+/// Fetch for the brute-force similarity scan — (meeting_id, chunk_index,
+/// text, embedding) for every indexed chunk. Text rides along because the
+/// ranking is hybrid: cosine similarity plus a lexical term-match boost.
+pub fn get_all_chunks(conn: &Connection) -> Result<Vec<(i64, i64, String, Vec<u8>)>> {
+    let mut stmt =
+        conn.prepare("SELECT meeting_id, chunk_index, text, embedding FROM meeting_chunks")?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+pub fn get_chunk_text(conn: &Connection, meeting_id: i64, chunk_index: i64) -> Result<String> {
+    conn.query_row(
+        "SELECT text FROM meeting_chunks WHERE meeting_id=?1 AND chunk_index=?2",
+        params![meeting_id, chunk_index],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Meetings with no rows in meeting_chunks — i.e. not searchable. Covers
+/// both meetings whose embedding failed at save time and meetings saved
+/// before chunked indexing existed (including ones with a legacy whole-doc
+/// `embedding` blob, which the chunk search no longer reads).
+pub fn meeting_ids_without_chunks(conn: &Connection) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM meetings m
+         WHERE NOT EXISTS (SELECT 1 FROM meeting_chunks c WHERE c.meeting_id = m.id)
+         ORDER BY m.id",
+    )?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, i64>(0))?
         .filter_map(|r| r.ok())
         .collect();
     Ok(rows)
@@ -344,6 +411,33 @@ pub fn get_checkpoint(conn: &Connection, audio_path: &str) -> Result<Option<Chec
 pub fn delete_checkpoint(conn: &Connection, audio_path: &str) -> Result<()> {
     conn.execute("DELETE FROM checkpoints WHERE audio_path=?1", params![audio_path])?;
     Ok(())
+}
+
+/// Marks a recording as "stop prompting me about this" — the resume/retry
+/// banner heuristics treat any unsaved recording (or live checkpoint) as
+/// unfinished work, and a user who deliberately walked away from one needs
+/// that dismissal to survive restarts and rebuilds. localStorage can't do
+/// that (dev and packaged builds run on different webview origins), so it
+/// lives here in the DB.
+pub fn dismiss_recording(conn: &Connection, audio_path: &str) -> Result<()> {
+    let dismissed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default();
+    conn.execute(
+        "INSERT OR REPLACE INTO dismissed_recordings (audio_path, dismissed_at) VALUES (?1, ?2)",
+        params![audio_path, dismissed_at],
+    )?;
+    Ok(())
+}
+
+pub fn is_recording_dismissed(conn: &Connection, audio_path: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dismissed_recordings WHERE audio_path=?1",
+        params![audio_path],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 const ASK_HISTORY_LIMIT: i64 = 50;

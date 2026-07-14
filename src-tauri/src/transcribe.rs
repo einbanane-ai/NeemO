@@ -76,7 +76,12 @@ pub struct OmittedRange {
 // paying for a failed allocation *and* a full second 3GB model reload on
 // fallback — check available memory up front and skip straight to CPU when
 // there isn't enough headroom for Metal to realistically succeed.
-const MIN_FREE_MB_FOR_GPU: u64 = 2500;
+// large-v3 itself is roughly 3 GB and Metal also needs room for compute
+// buffers plus the decoded recording. A 2.5 GB cutoff still allowed GPU
+// startup in the exact low-headroom state that repeatedly failed before the
+// first checkpoint. Prefer the slower CPU path until there is a real margin.
+const MIN_FREE_MB_FOR_FULL_MODEL_GPU: u64 = 5000;
+const MIN_FREE_MB_FOR_COMPACT_MODEL_GPU: u64 = 1500;
 const GPU_RETRY_ATTEMPTS: usize = 2;
 const GPU_RETRY_DELAY_MS: u64 = 2000;
 
@@ -123,7 +128,14 @@ pub fn run<F: FnMut(i32) + 'static>(
     // Attempting GPU when memory is already this tight both fails *and*
     // wastes a full 3GB model reload before falling back — skip straight to
     // CPU in that case instead of paying that cost every time.
-    let attempt_gpu = crate::sysinfo::free_memory_mb().is_none_or(|mb| mb >= MIN_FREE_MB_FOR_GPU);
+    let model_size_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(u64::MAX);
+    let min_free_mb_for_gpu = if model_size_bytes < 1_000_000_000 {
+        MIN_FREE_MB_FOR_COMPACT_MODEL_GPU
+    } else {
+        MIN_FREE_MB_FOR_FULL_MODEL_GPU
+    };
+    let attempt_gpu = crate::sysinfo::free_memory_mb()
+        .is_none_or(|mb| mb >= min_free_mb_for_gpu);
     if !attempt_gpu {
         eprintln!("Low free memory detected, skipping GPU attempt and going straight to CPU…");
         return run_once::<F>(
@@ -211,7 +223,11 @@ fn run_once<F: FnMut(i32) + 'static>(
     // quality right at a window boundary may be very slightly worse than one
     // continuous pass — a deliberate, much smaller cost than losing 16
     // minutes of real speech outright.
-    const CHUNK_DURATION_MS: i64 = 60_000;
+    // Keep chunks short enough that Stop remains responsive without relying
+    // on whisper-rs 0.13's broken `set_abort_callback_safe` implementation
+    // (it erases the closure type, then reads it back as the original type,
+    // which can spuriously abort every encode with error -6).
+    const CHUNK_DURATION_MS: i64 = 30_000;
     let chunk_samples = (CHUNK_DURATION_MS * SAMPLE_RATE_HZ / 1000) as usize;
 
     // Beam search was tried as a mitigation for the repetition-loop problem
@@ -258,9 +274,10 @@ fn run_once<F: FnMut(i32) + 'static>(
         on_segment(data.text.trim(), seg_start, seg_end);
     });
 
-    // Abort callback: whisper checks this periodically and stops if it returns true
-    let abort_for_whisper = abort.clone();
-    params.set_abort_callback_safe(move || abort_for_whisper.load(Ordering::Relaxed));
+    // Do not use whisper-rs 0.13's set_abort_callback_safe here. Its callback
+    // pointer has undefined behavior and was observed returning a phantom
+    // abort on the first encoder pass. Cancellation is checked safely at each
+    // 30-second chunk boundary below instead.
 
     let mut segments: Vec<TranscriptSegment> = Vec::new();
     let mut raw_parts: Vec<String> = Vec::new();

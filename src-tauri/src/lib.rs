@@ -35,6 +35,10 @@ fn whisper_model_path(dir: &PathBuf) -> PathBuf {
     dir.join("models").join("ggml-large-v3.bin")
 }
 
+fn low_memory_whisper_model_path(dir: &PathBuf) -> PathBuf {
+    dir.join("models").join("ggml-large-v3-turbo-q5_0.bin")
+}
+
 fn llama_model_path(dir: &PathBuf) -> PathBuf {
     dir.join("models").join("qwen2.5-7b-instruct-q4_k_m.gguf")
 }
@@ -192,7 +196,20 @@ async fn transcribe(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let dir = &state.data_dir;
-        let model = whisper_model_path(dir);
+        let full_model = whisper_model_path(dir);
+        let low_memory_model = low_memory_whisper_model_path(dir);
+        // The full large-v3 model needs roughly 4 GB just to begin CPU
+        // inference. On a busy 16 GB Mac it can load successfully and then
+        // fail on its first encoder allocation. Prefer the official 547 MB
+        // quantized Turbo model when available and memory is constrained.
+        let free_memory_mb = crate::sysinfo::free_memory_mb();
+        let model = if low_memory_model.exists()
+            && free_memory_mb.is_some_and(|mb| mb < 7_000)
+        {
+            low_memory_model
+        } else {
+            full_model
+        };
 
         if !model.exists() {
             return Err("Whisper model not found. Complete setup first.".into());
@@ -371,6 +388,11 @@ async fn cleanup_text(
             return Err("LLM model not found. Complete setup first.".into());
         }
 
+        // Whisper playback caching can retain tens or hundreds of MB of
+        // decoded PCM. Cleanup no longer needs it, so release it before the
+        // much larger Qwen model and KV cache are allocated.
+        *state.audio_cache.lock().unwrap() = None;
+
         let glossary = {
             let db = state.db.lock().unwrap();
             database::build_llm_glossary(&db).unwrap_or_default()
@@ -383,6 +405,8 @@ async fn cleanup_text(
         }).ok();
 
         let app_for_tok = app.clone();
+        let app_for_section = app.clone();
+        let app_for_phase = app.clone();
         let llama_pid_store = state.llama_pid.clone();
         let cleanup_result = cleanup::run_streaming(
             &req.raw_text,
@@ -394,6 +418,28 @@ async fn cleanup_text(
             llama_pid_store,
             move |chunk| {
                 app_for_tok.emit("llm-token", chunk).ok();
+            },
+            move |section, total| {
+                let percent = 80 + (((section - 1) * 18) / total.max(1)) as i32;
+                app_for_section.emit("transcription-progress", ProgressEvent {
+                    stage: "cleaning".into(),
+                    percent,
+                    message: format!("Loading model and cleaning section {section} of {total}…"),
+                }).ok();
+            },
+            move |section, total, phase| {
+                let verb = match phase {
+                    "loading" => "Loading Qwen model",
+                    "processing" => "Reading transcript section",
+                    "generating" => "Generating cleaned text",
+                    _ => "Cleaning transcript",
+                };
+                let percent = 80 + (((section - 1) * 18) / total.max(1)) as i32;
+                app_for_phase.emit("transcription-progress", ProgressEvent {
+                    stage: "cleaning".into(),
+                    percent,
+                    message: format!("{verb} — section {section} of {total}"),
+                }).ok();
             },
         );
 
@@ -594,6 +640,68 @@ fn discard_recording(temp_path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Return the newest in-app recording that has not been saved as a meeting.
+/// This is intentionally discovered from disk rather than browser storage:
+/// an early failure can happen before the frontend has durable retry state.
+#[tauri::command]
+fn get_latest_unsaved_recording(state: State<AppState>) -> Result<Option<String>, String> {
+    let db = state.db.lock().unwrap();
+    latest_unsaved_recording(&db, &recordings_dir(&state.data_dir)).map_err(|e| e.to_string())
+}
+
+fn latest_unsaved_recording(
+    db: &rusqlite::Connection,
+    recordings: &std::path::Path,
+) -> anyhow::Result<Option<String>> {
+    let mut recordings = std::fs::read_dir(recordings)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_wav = path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
+            if !is_wav {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect::<Vec<_>>();
+    recordings.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, path) in recordings {
+        let path_string = path.display().to_string();
+        let saved_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM meetings WHERE audio_path=?1",
+            [&path_string],
+            |row| row.get(0),
+        )?;
+        // A dismissed recording was deliberately walked away from — don't
+        // re-surface it as unfinished work on every launch.
+        if saved_count == 0 && !database::is_recording_dismissed(db, &path_string)? {
+            return Ok(Some(path_string));
+        }
+    }
+    Ok(None)
+}
+
+/// Permanently silence the resume/retry prompts for one recording: persist
+/// the dismissal in the DB (localStorage doesn't survive across dev/packaged
+/// webview origins) and drop any checkpoint it left behind.
+#[tauri::command]
+fn dismiss_recording(audio_path: String, state: State<AppState>) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    database::dismiss_recording(&db, &audio_path).map_err(|e| e.to_string())?;
+    database::delete_checkpoint(&db, &audio_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn is_recording_dismissed(audio_path: String, state: State<AppState>) -> Result<bool, String> {
+    let db = state.db.lock().unwrap();
+    database::is_recording_dismissed(&db, &audio_path).map_err(|e| e.to_string())
+}
+
 // ── Glossary CRUD ─────────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -662,17 +770,22 @@ async fn save_meeting(
         let embed_model = embedding_model_path(dir);
 
         // Embedding is best-effort: if it fails (or setup was skipped), still
-        // save the meeting with embedding=NULL — it just won't be searchable.
-        let embedding_blob = if embed_bin.exists() && embed_model.exists() {
-            match embeddings::embed(&embed_bin, &embed_model, &req.cleaned_text, "search_document: ") {
-                Ok(v) => Some(embeddings::serialize_embedding(&v)),
+        // save the meeting without chunks — it just won't be searchable until
+        // the startup backfill retries it. Long transcripts are chunked
+        // because llama-embedding rejects inputs over its batch size.
+        let chunk_embeddings: Vec<(String, Vec<u8>)> = if embed_bin.exists() && embed_model.exists() {
+            match embeddings::embed_document(&embed_bin, &embed_model, &req.cleaned_text) {
+                Ok(chunks) => chunks
+                    .into_iter()
+                    .map(|(text, v)| (text, embeddings::serialize_embedding(&v)))
+                    .collect(),
                 Err(e) => {
                     eprintln!("save_meeting: embedding failed, saving without search support: {e}");
-                    None
+                    vec![]
                 }
             }
         } else {
-            None
+            vec![]
         };
 
         let confidence_pct = if req.word_count > 0 {
@@ -706,9 +819,15 @@ async fn save_meeting(
         let record = database::save_meeting(
             &db, &req.label, &req.created_at, req.audio_path.as_deref(),
             &req.raw_text, &req.cleaned_text, req.uncertain_count, req.word_count,
-            confidence_pct, embedding_blob.as_deref(),
+            confidence_pct,
             summary.as_deref(), action_items.as_deref(),
         ).map_err(|e| e.to_string())?;
+
+        if !chunk_embeddings.is_empty() {
+            if let Err(e) = database::replace_meeting_chunks(&db, record.id, &chunk_embeddings) {
+                eprintln!("save_meeting: failed to store search chunks: {e}");
+            }
+        }
 
         Ok(database::MeetingSummary {
             id: record.id,
@@ -812,6 +931,99 @@ const TOP_K: usize = 4;
 const MIN_SIMILARITY: f32 = 0.35;
 const MAX_CONTEXT_CHARS_PER_MEETING: usize = 3000;
 
+/// Consonants-only fingerprint of a word ("brayden" → "brdn"). Dense
+/// embeddings are weakest exactly on proper names, and Whisper spells names
+/// however it hears them ("Braden" vs "Brayden") — matching on the
+/// consonant skeleton catches those variants where an exact match can't.
+fn consonant_skeleton(word: &str) -> String {
+    word.chars()
+        .filter(|c| c.is_ascii_alphabetic() && !"aeiouy".contains(*c))
+        .collect()
+}
+
+/// Small additive boost when a chunk literally contains the question's
+/// distinctive terms (exact or consonant-skeleton match). Capped well below
+/// typical cosine gaps so it nudges near-ties — a name-dropping chunk past
+/// a thematically-similar one — without letting keyword spam outrank
+/// semantics.
+fn lexical_bonus(question: &str, chunk_text: &str) -> f32 {
+    const COMMON: &[&str] = &[
+        "what", "were", "when", "where", "which", "that", "this", "with", "from",
+        "have", "does", "will", "would", "could", "should", "about", "there",
+        "them", "they", "their", "then", "than", "been", "being", "meeting",
+    ];
+    let chunk_lower = chunk_text.to_lowercase();
+    let skeletons: std::collections::HashSet<String> = chunk_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 4)
+        .map(consonant_skeleton)
+        .filter(|s| s.len() >= 3)
+        .collect();
+
+    let mut matched = 0;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for term in question.split(|c: char| !c.is_alphanumeric()) {
+        let t = term.to_lowercase();
+        if t.len() < 4 || COMMON.contains(&t.as_str()) || !seen.insert(t.clone()) {
+            continue;
+        }
+        let skel = consonant_skeleton(&t);
+        if chunk_lower.contains(&t) || (skel.len() >= 3 && skeletons.contains(&skel)) {
+            matched += 1;
+        }
+    }
+    (matched as f32 * 0.06).min(0.12)
+}
+
+/// System prompt for the knowledge-base answer step. Two behaviors matter
+/// beyond the obvious grounding rules: the model must synthesize across ALL
+/// excerpts (7B models tend to latch onto one and ignore the rest), and it
+/// must treat spelling variants of names as the same person — these are
+/// voice transcripts, so the same "Sara" can surface as "Sarah" in another
+/// meeting, and the user's question will match at most one of them.
+fn build_kb_system_prompt(context: &str) -> String {
+    format!(
+        "You are a helpful assistant answering questions about the user's saved meeting \
+         transcripts. Use only the meeting excerpts below as context. Check every excerpt — \
+         relevant details are often spread across several meetings — and combine everything \
+         you find into one answer. When you reference a meeting, refer to it by its exact \
+         label in quotes. These are voice transcripts, so names and terms may be spelled \
+         inconsistently between meetings (the same person might appear as \"Sara\" in one \
+         and \"Sarah\" in another); treat close spelling variants as the same person or \
+         thing. When asked about someone's follow-ups, action items, or commitments, \
+         include anything that person said they would do, planned to do, or were asked to \
+         do, and name the meeting each item came from. If none of the excerpts contain the \
+         answer, say so clearly — do not make anything up.\n\n{context}"
+    )
+}
+
+/// Rank meetings by their best-scoring chunk (hybrid: cosine similarity +
+/// lexical term boost). Returns (meeting_id, score, chunk_index) sorted
+/// best-first — one entry per meeting, so a single long meeting can't crowd
+/// the others out of the context window.
+fn rank_meetings_by_chunk(
+    query_vec: &[f32],
+    question: &str,
+    chunks: &[(i64, i64, String, Vec<u8>)],
+) -> Vec<(i64, f32, i64)> {
+    let mut best_per_meeting: std::collections::HashMap<i64, (f32, i64)> =
+        std::collections::HashMap::new();
+    for (meeting_id, chunk_index, text, blob) in chunks {
+        let v = embeddings::deserialize_embedding(blob);
+        let score = embeddings::cosine_similarity(query_vec, &v) + lexical_bonus(question, text);
+        let entry = best_per_meeting.entry(*meeting_id).or_insert((score, *chunk_index));
+        if score > entry.0 {
+            *entry = (score, *chunk_index);
+        }
+    }
+    let mut scored: Vec<(i64, f32, i64)> = best_per_meeting
+        .into_iter()
+        .map(|(id, (score, chunk_index))| (id, score, chunk_index))
+        .collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+}
+
 fn truncate_chars(s: &str, n: usize) -> String {
     // Char-boundary-safe truncation — cleaned_text can contain multi-byte
     // UTF-8 (curly quotes, em-dashes from LLM cleanup); naive byte slicing
@@ -848,14 +1060,25 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
             let _ = database::save_ask_history(&db, &req.question, &resp.answer, &citations_json);
         };
 
-        let all: Vec<(i64, Vec<u8>)> = {
+        let all_chunks: Vec<(i64, i64, String, Vec<u8>)> = {
             let db = state.db.lock().unwrap();
-            database::get_all_embeddings(&db).map_err(|e| e.to_string())?
+            database::get_all_chunks(&db).map_err(|e| e.to_string())?
         };
 
-        if all.is_empty() {
+        if all_chunks.is_empty() {
+            let has_meetings = {
+                let db = state.db.lock().unwrap();
+                !database::list_meetings(&db).map_err(|e| e.to_string())?.is_empty()
+            };
             let resp = AskResponse {
-                answer: "You don't have any saved meetings yet. Save a transcript, then ask again.".into(),
+                answer: if has_meetings {
+                    // Meetings exist but none are indexed — the startup
+                    // backfill hasn't finished (or the embedding model is
+                    // missing/failing).
+                    "Your saved meetings haven't been indexed for search yet. Give it a moment and ask again.".into()
+                } else {
+                    "You don't have any saved meetings yet. Save a transcript, then ask again.".into()
+                },
                 citations: vec![],
             };
             save_history(&resp);
@@ -865,16 +1088,9 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
         let query_vec = embeddings::embed(&embed_bin, &embed_model, &req.question, "search_query: ")
             .map_err(|e| e.to_string())?;
 
-        let mut scored: Vec<(i64, f32)> = all
-            .iter()
-            .map(|(id, blob)| {
-                let v = embeddings::deserialize_embedding(blob);
-                (*id, embeddings::cosine_similarity(&query_vec, &v))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut scored = rank_meetings_by_chunk(&query_vec, &req.question, &all_chunks);
         scored.truncate(TOP_K);
-        scored.retain(|(_, score)| *score >= MIN_SIMILARITY);
+        scored.retain(|(_, score, _)| *score >= MIN_SIMILARITY);
 
         if scored.is_empty() {
             let resp = AskResponse {
@@ -888,9 +1104,13 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
         let db = state.db.lock().unwrap();
         let mut context_parts = Vec::new();
         let mut citations = Vec::new();
-        for (id, score) in &scored {
+        for (id, score, chunk_index) in &scored {
             let meeting = database::get_meeting(&db, *id).map_err(|e| e.to_string())?;
-            let excerpt = truncate_chars(&meeting.cleaned_text, MAX_CONTEXT_CHARS_PER_MEETING);
+            // Feed the LLM the best-matching chunk, not the head of the
+            // transcript — the relevant part of a long meeting is rarely
+            // its first few minutes.
+            let chunk = database::get_chunk_text(&db, *id, *chunk_index).map_err(|e| e.to_string())?;
+            let excerpt = truncate_chars(&chunk, MAX_CONTEXT_CHARS_PER_MEETING);
             context_parts.push(format!(
                 "[Meeting: \"{}\" — {}]\n{}",
                 meeting.label, meeting.created_at, excerpt
@@ -899,20 +1119,16 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
         }
         drop(db);
 
-        let system_prompt = format!(
-            "You are a helpful assistant answering questions about the user's saved meeting \
-             transcripts. Only use the meeting excerpts below as context. If they don't contain \
-             the answer, say so clearly — do not make anything up. When you reference a meeting, \
-             refer to it by its exact label in quotes.\n\n{}",
-            context_parts.join("\n\n---\n\n")
-        );
+        let system_prompt = build_kb_system_prompt(&context_parts.join("\n\n---\n\n"));
 
         let llama_pid_store = state.llama_pid.clone();
         let app_for_tok = app.clone();
         let answer = llm::complete(
             &llama_bin, &llama_model, &system_prompt, &req.question,
             llama_pid_store,
+            llm::CompletionOptions::default(),
             move |chunk| { app_for_tok.emit("kb-token", chunk).ok(); },
+            |_| {},
         ).map_err(|e| e.to_string())?;
 
         let resp = AskResponse { answer, citations };
@@ -942,6 +1158,64 @@ fn list_ask_history(state: State<AppState>) -> Result<Vec<AskHistoryEntry>, Stri
 // ── App entry ─────────────────────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Indexes every meeting that has no search chunks yet — both meetings whose
+/// embedding failed at save time (historically: transcripts over the
+/// embedder's 2048-token batch limit, before chunking existed) and meetings
+/// saved before chunked indexing. Runs on a background thread at startup;
+/// each meeting is embedded without holding the DB lock so the app stays
+/// responsive.
+fn backfill_search_index(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let dir = &state.data_dir;
+    let embed_bin = llama_embedding_bin_path(dir);
+    let embed_model = embedding_model_path(dir);
+    if !embed_bin.exists() || !embed_model.exists() {
+        return;
+    }
+
+    let ids = {
+        let db = state.db.lock().unwrap();
+        match database::meeting_ids_without_chunks(&db) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("backfill_search_index: listing meetings failed: {e}");
+                return;
+            }
+        }
+    };
+
+    for id in ids {
+        let text = {
+            let db = state.db.lock().unwrap();
+            match database::get_meeting(&db, id) {
+                Ok(m) => m.cleaned_text,
+                Err(e) => {
+                    eprintln!("backfill_search_index: loading meeting {id} failed: {e}");
+                    continue;
+                }
+            }
+        };
+        match embeddings::embed_document(&embed_bin, &embed_model, &text) {
+            Ok(chunks) => {
+                let blobs: Vec<(String, Vec<u8>)> = chunks
+                    .into_iter()
+                    .map(|(t, v)| (t, embeddings::serialize_embedding(&v)))
+                    .collect();
+                if blobs.is_empty() {
+                    continue;
+                }
+                let n = blobs.len();
+                let db = state.db.lock().unwrap();
+                match database::replace_meeting_chunks(&db, id, &blobs) {
+                    Ok(()) => eprintln!("backfill_search_index: indexed meeting {id} ({n} chunks)"),
+                    Err(e) => eprintln!("backfill_search_index: storing chunks for meeting {id} failed: {e}"),
+                }
+            }
+            Err(e) => eprintln!("backfill_search_index: embedding meeting {id} failed: {e}"),
+        }
+    }
+}
+
 pub fn run() {
     let dir = data_dir();
     std::fs::create_dir_all(dir.join("models")).ok();
@@ -961,6 +1235,11 @@ pub fn run() {
             abort: Arc::new(AtomicBool::new(false)),
             llama_pid: Arc::new(Mutex::new(None)),
         })
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || backfill_search_index(&handle));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             check_setup,
             restart_app,
@@ -976,6 +1255,9 @@ pub fn run() {
             get_audio_segment,
             import_recording,
             discard_recording,
+            get_latest_unsaved_recording,
+            dismiss_recording,
+            is_recording_dismissed,
             get_glossary,
             add_glossary_entry,
             update_glossary_entry,
@@ -991,4 +1273,168 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod resume_prompt_tests {
+    use crate::database;
+
+    #[test]
+    fn unsaved_recording_discovery_respects_saves_and_dismissals() {
+        let dir = std::env::temp_dir().join(format!("neemo_test_{}", std::process::id()));
+        let rec_dir = dir.join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let db = database::open(&dir.join("test.db")).unwrap();
+
+        let older = rec_dir.join("recording-1.wav");
+        let newer = rec_dir.join("recording-2.wav");
+        std::fs::write(&older, b"x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&newer, b"x").unwrap();
+
+        // Newest unsaved recording wins.
+        let found = crate::latest_unsaved_recording(&db, &rec_dir).unwrap();
+        assert_eq!(found.as_deref(), Some(newer.to_str().unwrap()));
+
+        // Saving it as a meeting makes discovery fall back to the older one —
+        // this is exactly the "orphan recording nags forever" scenario.
+        database::save_meeting(
+            &db, "m", "2026-07-14T00:00:00Z", Some(newer.to_str().unwrap()),
+            "raw", "clean", 0, 1, 100.0, None, None,
+        ).unwrap();
+        let found = crate::latest_unsaved_recording(&db, &rec_dir).unwrap();
+        assert_eq!(found.as_deref(), Some(older.to_str().unwrap()));
+
+        // Dismissing the orphan silences discovery for good.
+        database::dismiss_recording(&db, older.to_str().unwrap()).unwrap();
+        assert!(database::is_recording_dismissed(&db, older.to_str().unwrap()).unwrap());
+        let found = crate::latest_unsaved_recording(&db, &rec_dir).unwrap();
+        assert_eq!(found, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod kb_search_tests {
+    use crate::{database, embeddings};
+    use std::path::Path;
+
+    /// Manual end-to-end harness for the knowledge-base search index. Needs
+    /// the local embedding model from setup and a throwaway copy of a real
+    /// knowledge.db (it writes chunk rows into it):
+    ///
+    ///   sqlite3 ~/.neemo/knowledge.db ".backup '/tmp/kb_copy.db'"
+    ///   NEEMO_TEST_DB=/tmp/kb_copy.db NEEMO_TEST_QUERIES='q1|q2' \
+    ///     cargo test backfill_and_search_real_db -- --ignored --nocapture
+    ///
+    /// Backfills every un-indexed meeting, then ranks meetings for each
+    /// query and asserts the results aren't degenerate (different queries
+    /// must be able to surface different meetings).
+    #[test]
+    #[ignore]
+    fn backfill_and_search_real_db() {
+        let db_path = std::env::var("NEEMO_TEST_DB")
+            .expect("set NEEMO_TEST_DB to a copy of knowledge.db");
+        let queries_raw = std::env::var("NEEMO_TEST_QUERIES")
+            .expect("set NEEMO_TEST_QUERIES to |-separated test questions");
+        let queries: Vec<&str> = queries_raw.split('|').collect();
+
+        let dir = crate::data_dir();
+        let embed_bin = crate::llama_embedding_bin_path(&dir);
+        let embed_model = crate::embedding_model_path(&dir);
+        assert!(embed_bin.exists() && embed_model.exists(), "embedding model not set up");
+
+        let conn = database::open(Path::new(&db_path)).unwrap();
+
+        // Backfill exactly like backfill_search_index does at startup.
+        let ids = database::meeting_ids_without_chunks(&conn).unwrap();
+        println!("meetings to index: {ids:?}");
+        for id in &ids {
+            let m = database::get_meeting(&conn, *id).unwrap();
+            let chunks = embeddings::embed_document(&embed_bin, &embed_model, &m.cleaned_text)
+                .unwrap_or_else(|e| panic!("embedding meeting {id} failed: {e}"));
+            let blobs: Vec<(String, Vec<u8>)> = chunks
+                .into_iter()
+                .map(|(t, v)| {
+                    assert_eq!(v.len(), 768, "unexpected embedding dimension");
+                    (t, embeddings::serialize_embedding(&v))
+                })
+                .collect();
+            assert!(!blobs.is_empty(), "meeting {id} produced no chunks");
+            database::replace_meeting_chunks(&conn, *id, &blobs).unwrap();
+            println!("indexed meeting {id} ({} chunks)", blobs.len());
+        }
+        assert!(
+            database::meeting_ids_without_chunks(&conn).unwrap().is_empty(),
+            "backfill left meetings un-indexed"
+        );
+
+        // Rank meetings per query with the exact scorer ask_knowledge_base uses.
+        let all = database::get_all_chunks(&conn).unwrap();
+        println!("total indexed chunks: {}", all.len());
+        let mut top_meetings = std::collections::HashSet::new();
+        for q in &queries {
+            let qv = embeddings::embed(&embed_bin, &embed_model, q, "search_query: ").unwrap();
+            let ranked = crate::rank_meetings_by_chunk(&qv, q, &all);
+            println!("\nQ: {q}");
+            for (mid, s, _ci) in ranked.iter().take(4) {
+                let m = database::get_meeting(&conn, *mid).unwrap();
+                println!("  {s:.3}  meeting {mid}: {}", m.label);
+            }
+            top_meetings.insert(ranked[0].0);
+
+            // Optional: dump the LLM context ask_knowledge_base would build
+            // for the FIRST query, so the answer step can be exercised
+            // manually with llama-completion.
+            if let Ok(dump) = std::env::var("NEEMO_TEST_DUMP_CONTEXT") {
+                if q == &queries[0] {
+                    let mut parts = Vec::new();
+                    for (mid, _s, ci) in ranked.iter().take(crate::TOP_K) {
+                        let m = database::get_meeting(&conn, *mid).unwrap();
+                        let chunk = database::get_chunk_text(&conn, *mid, *ci).unwrap();
+                        let excerpt = crate::truncate_chars(&chunk, crate::MAX_CONTEXT_CHARS_PER_MEETING);
+                        parts.push(format!("[Meeting: \"{}\" — {}]\n{}", m.label, m.created_at, excerpt));
+                    }
+                    let system_prompt = crate::build_kb_system_prompt(&parts.join("\n\n---\n\n"));
+                    std::fs::write(&dump, system_prompt).unwrap();
+                }
+            }
+        }
+        assert!(
+            queries.len() < 2 || top_meetings.len() >= 2,
+            "degenerate search: every query ranked the same meeting first"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lexical_bonus_tests {
+    use crate::{consonant_skeleton, lexical_bonus};
+
+    #[test]
+    fn skeleton_matches_name_spelling_variants() {
+        assert_eq!(consonant_skeleton("brayden"), consonant_skeleton("braden"));
+        assert_ne!(consonant_skeleton("brayden"), consonant_skeleton("brandon"));
+    }
+
+    #[test]
+    fn bonus_for_exact_and_variant_name_matches() {
+        let chunk = "Braden will send the updated spend plan to Lisa on Friday.";
+        assert!(lexical_bonus("What were the followups for Brayden?", chunk) > 0.0);
+        assert!(lexical_bonus("What did Braden commit to?", chunk) > 0.0);
+    }
+
+    #[test]
+    fn no_bonus_from_common_words_or_unrelated_terms() {
+        let chunk = "They were talking about what the meeting should cover.";
+        assert_eq!(lexical_bonus("What were the followups for Brayden?", chunk), 0.0);
+    }
+
+    #[test]
+    fn bonus_is_capped() {
+        let chunk = "orbital guardian campaign catalog quarterly followups";
+        let q = "orbital guardian campaign catalog quarterly followups status";
+        assert!(lexical_bonus(q, chunk) <= 0.12 + f32::EPSILON);
+    }
 }

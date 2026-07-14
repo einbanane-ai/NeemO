@@ -99,6 +99,46 @@ fn resample(input: Vec<f32>, from_rate: usize, to_rate: usize) -> Result<Vec<f32
     Ok(output)
 }
 
+/// How much leading audio to keep before the detected speech onset — enough
+/// for a natural attack, not enough to register as dead air.
+const ONSET_LEAD_MS: usize = 80;
+
+/// Offset (in samples) of the first speech in `samples`, minus a short lead.
+///
+/// Whisper's word timestamps routinely place start_ms 200ms–1s before the
+/// word is actually spoken (the silent gap before a word gets attributed to
+/// the word itself), so playing the raw [start_ms, end_ms] slice opens with
+/// dead air. Detect the onset by RMS energy over 10ms windows: anything
+/// quieter than 3× the clip's noise floor (or 5% of its peak) is silence.
+/// Returns 0 — no trim — when the clip starts with speech already, or is
+/// silent throughout (nothing to anchor to).
+fn speech_onset_offset(samples: &[f32], sample_rate: usize) -> usize {
+    let win = sample_rate / 100;
+    if win == 0 || samples.len() < win {
+        return 0;
+    }
+    let rms: Vec<f32> = samples
+        .chunks(win)
+        .map(|w| (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt())
+        .collect();
+    let peak = rms.iter().cloned().fold(0.0f32, f32::max);
+    if peak < 1e-4 {
+        return 0;
+    }
+    // Noise floor = the quietest fifth of windows; robust against clips that
+    // are mostly speech, where a mean would overshoot.
+    let mut sorted = rms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let floor = sorted[sorted.len() / 5];
+    let threshold = (floor * 3.0).max(peak * 0.05);
+    let Some(onset_win) = rms.iter().position(|&r| r >= threshold) else {
+        // All windows below threshold (uniform level, e.g. wall-to-wall
+        // speech pushed the floor up to the peak) — don't trim anything.
+        return 0;
+    };
+    (onset_win * win).saturating_sub(ONSET_LEAD_MS * sample_rate / 1000)
+}
+
 /// Extract a slice of the original 16kHz PCM as a base64-encoded WAV for playback.
 pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> Result<String> {
     let pad_ms = 150i64;
@@ -107,6 +147,7 @@ pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> R
     let end = (((end_ms + pad_ms) as usize * TARGET_SAMPLE_RATE / 1000) + 1).min(samples_16k.len());
 
     let slice = &samples_16k[start..end];
+    let slice = &slice[speech_onset_offset(slice, TARGET_SAMPLE_RATE)..];
 
     let mut cursor = std::io::Cursor::new(Vec::new());
     let spec = hound::WavSpec {
@@ -124,4 +165,56 @@ pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> R
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     Ok(STANDARD.encode(cursor.into_inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: usize = 16_000;
+
+    fn tone(ms: usize, amp: f32) -> Vec<f32> {
+        (0..ms * SR / 1000)
+            .map(|i| amp * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / SR as f32).sin())
+            .collect()
+    }
+
+    fn noise(ms: usize, amp: f32) -> Vec<f32> {
+        // Deterministic pseudo-noise; rand isn't a dependency.
+        (0..ms * SR / 1000)
+            .map(|i| amp * ((i * 2654435761) % 2000) as f32 / 1000.0 - amp)
+            .collect()
+    }
+
+    #[test]
+    fn onset_zero_for_pure_silence() {
+        assert_eq!(speech_onset_offset(&vec![0.0; SR], SR), 0);
+        assert_eq!(speech_onset_offset(&noise(1000, 0.00005), SR), 0);
+    }
+
+    #[test]
+    fn onset_zero_when_speech_starts_immediately() {
+        assert_eq!(speech_onset_offset(&tone(800, 0.3), SR), 0);
+    }
+
+    #[test]
+    fn onset_trims_leading_silence_but_keeps_short_lead() {
+        let mut clip = noise(500, 0.001);
+        clip.extend(tone(600, 0.3));
+        let offset = speech_onset_offset(&clip, SR);
+        let expected = (500 - ONSET_LEAD_MS) * SR / 1000;
+        let tolerance = 30 * SR / 1000;
+        assert!(
+            (offset as i64 - expected as i64).unsigned_abs() as usize <= tolerance,
+            "offset {offset} not within {tolerance} of {expected}"
+        );
+    }
+
+    #[test]
+    fn onset_never_exceeds_clip_length() {
+        let clip = noise(200, 0.001);
+        assert!(speech_onset_offset(&clip, SR) <= clip.len());
+        let short = tone(5, 0.3);
+        assert_eq!(speech_onset_offset(&short, SR), 0);
+    }
 }

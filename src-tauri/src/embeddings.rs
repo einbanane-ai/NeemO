@@ -2,6 +2,66 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// Max chars per embedding chunk. llama-embedding hard-fails ("number of
+/// tokens in input line exceeds batch size") past 2048 tokens per input, and
+/// real meeting transcripts run ~4 chars/token (worst realistic English is
+/// ~3), so 4000 chars stays comfortably under the limit with headroom for
+/// the task-instruction prefix.
+pub const CHUNK_MAX_CHARS: usize = 4000;
+
+/// Splits `text` into chunks of at most `max_chars` characters, breaking on
+/// whitespace so words are never split. A single word longer than
+/// `max_chars` (pathological input) is split mid-word rather than producing
+/// an oversized chunk.
+pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_chars = word.chars().count();
+        let current_chars = current.chars().count();
+        if !current.is_empty() && current_chars + 1 + word_chars > max_chars {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if word_chars > max_chars {
+            // Flush anything pending, then hard-split the oversized word.
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            let cs: Vec<char> = word.chars().collect();
+            for piece in cs.chunks(max_chars) {
+                chunks.push(piece.iter().collect());
+            }
+            continue;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Chunks a document and embeds every chunk with the "search_document: "
+/// prefix. Returns (chunk_text, embedding) pairs in document order. Any
+/// chunk failing to embed fails the whole document, so callers never end up
+/// with a partially indexed meeting.
+pub fn embed_document(
+    llama_embedding_bin: &Path,
+    model_path: &Path,
+    text: &str,
+) -> Result<Vec<(String, Vec<f32>)>> {
+    chunk_text(text, CHUNK_MAX_CHARS)
+        .into_iter()
+        .map(|chunk| {
+            let vec = embed(llama_embedding_bin, model_path, &chunk, "search_document: ")?;
+            Ok((chunk, vec))
+        })
+        .collect()
+}
+
 /// Embeds `text` using llama-embedding (nomic-embed-text-v1.5).
 ///
 /// `prefix` must be "search_document: " when embedding content to be
@@ -84,4 +144,52 @@ pub fn deserialize_embedding(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_empty_text() {
+        assert!(chunk_text("", 100).is_empty());
+        assert!(chunk_text("   \n\t ", 100).is_empty());
+    }
+
+    #[test]
+    fn chunk_short_text_is_single_chunk() {
+        let chunks = chunk_text("hello world", 100);
+        assert_eq!(chunks, vec!["hello world"]);
+    }
+
+    #[test]
+    fn chunk_long_text_respects_limit_and_keeps_words_whole() {
+        let text = (0..500).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let chunks = chunk_text(&text, 80);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= 80, "chunk over limit: {chunk}");
+        }
+        // No word split across chunks, none dropped: rejoining reproduces input.
+        assert_eq!(chunks.join(" "), text);
+    }
+
+    #[test]
+    fn chunk_oversized_word_is_hard_split() {
+        let word = "x".repeat(250);
+        let chunks = chunk_text(&format!("start {word} end"), 100);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 100));
+        assert_eq!(chunks.concat().matches('x').count(), 250);
+    }
+
+    #[test]
+    fn chunk_is_char_boundary_safe() {
+        // Multi-byte chars (em-dashes, curly quotes appear in cleaned
+        // transcripts) must not panic or split mid-character.
+        let text = "“quoted” — text ".repeat(50);
+        let chunks = chunk_text(&text, 30);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= 30);
+        }
+    }
 }

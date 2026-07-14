@@ -20,7 +20,16 @@ pub fn run(
         - <item>\n\
         If there are no clear action items, write a single line: None identified.";
 
-    let output = llm::complete(llama_bin, model_path, system_prompt, cleaned_text, pid_store, |_| {})?;
+    let output = llm::complete(
+        llama_bin,
+        model_path,
+        system_prompt,
+        cleaned_text,
+        pid_store,
+        llm::CompletionOptions::default(),
+        |_| {},
+        |_| {},
+    )?;
 
     let action_idx = output
         .find("ACTION_ITEMS:")

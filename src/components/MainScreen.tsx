@@ -10,10 +10,10 @@ import SpeakerNamingModal from "./SpeakerNamingModal";
 import type { TranscriptionResult, DiarizationResponse, DiarizedSegment } from "../types";
 
 type Stage = "idle" | "transcribing" | "reviewing" | "cleaning" | "done" | "error";
-type ActivePanel = "none" | "glossary" | "conversations";
 type CheckpointInfo = { stage: string; percent_done: number };
 
 const LAST_AUDIO_PATH_KEY = "neemo-last-audio-path";
+const DISMISSED_AUDIO_PATH_KEY = "neemo-dismissed-audio-path";
 
 export default function MainScreen() {
   const [stage, setStage] = useState<Stage>("idle");
@@ -21,7 +21,11 @@ export default function MainScreen() {
   const [result, setResult] = useState<TranscriptionResult | null>(null);
   const [cleaned, setCleaned] = useState<string>("");
   const [error, setError] = useState<string>("");
-  const [activePanel, setActivePanel] = useState<ActivePanel>("none");
+  // Independent toggles — conversations dock on the left, glossary on the
+  // right, and both can be open at once.
+  const [showConversations, setShowConversations] = useState(false);
+  const [showGlossary, setShowGlossary] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [saveLabel, setSaveLabel] = useState("");
@@ -95,14 +99,26 @@ export default function MainScreen() {
   // checkpoint, but nothing pointed the user back at it until now — check
   // the last in-flight file (remembered in localStorage) for one on mount.
   useEffect(() => {
-    const savedPath = localStorage.getItem(LAST_AUDIO_PATH_KEY);
-    if (!savedPath) return;
-    invoke<CheckpointInfo | null>("get_checkpoint_info", { audioPath: savedPath }).then((info) => {
-      if (info) {
-        setAudioPath(savedPath);
-        setCheckpointInfo(info);
-      }
-    });
+    const restoreRecording = async () => {
+      const rememberedPath = localStorage.getItem(LAST_AUDIO_PATH_KEY);
+      const latestUnsavedPath = await invoke<string | null>("get_latest_unsaved_recording").catch(() => null);
+      const savedPath = latestUnsavedPath ?? rememberedPath;
+      if (!savedPath || savedPath === localStorage.getItem(DISMISSED_AUDIO_PATH_KEY)) return;
+      // Dismissals persist in the DB, not just localStorage — the webview
+      // origin (and so localStorage) differs between dev and packaged
+      // builds, which made dismissed prompts come back from the dead.
+      const dismissed = await invoke<boolean>("is_recording_dismissed", { audioPath: savedPath }).catch(() => false);
+      if (dismissed) return;
+
+      // Keep the recording recoverable even when the previous attempt failed
+      // before Whisper created its first checkpoint. Disk discovery above is
+      // the fallback when the webview's local storage did not survive.
+      localStorage.setItem(LAST_AUDIO_PATH_KEY, savedPath);
+      setAudioPath(savedPath);
+      const info = await invoke<CheckpointInfo | null>("get_checkpoint_info", { audioPath: savedPath });
+      if (info) setCheckpointInfo(info);
+    };
+    restoreRecording();
   }, []);
 
   useEffect(() => {
@@ -168,6 +184,7 @@ export default function MainScreen() {
     setCheckpointInfo(null);
     setLiveText("");
     localStorage.setItem(LAST_AUDIO_PATH_KEY, path);
+    localStorage.removeItem(DISMISSED_AUDIO_PATH_KEY);
 
     try {
       // If a previous attempt on this exact file got through Whisper but
@@ -339,11 +356,49 @@ export default function MainScreen() {
   const discardCheckpoint = async () => {
     if (!audioPath) return;
     try {
-      await invoke("discard_checkpoint", { audioPath });
+      // dismiss_recording also drops the checkpoint, and keeps this file
+      // from resurfacing via disk discovery on the next launch.
+      await invoke("dismiss_recording", { audioPath });
     } finally {
       setCheckpointInfo(null);
+      setAudioPath(null);
       localStorage.removeItem(LAST_AUDIO_PATH_KEY);
     }
+  };
+
+  // "Clear" is a two-click affair (arm, then confirm) since it wipes an
+  // unsaved transcript — a native confirm() dialog isn't reliable in the
+  // webview, so the button itself becomes the confirmation.
+  useEffect(() => {
+    if (!confirmingClear) return;
+    const t = setTimeout(() => setConfirmingClear(false), 3000);
+    return () => clearTimeout(t);
+  }, [confirmingClear]);
+
+  // Resets the workspace after a finished transcript: clears the cleaned
+  // output and raw transcript from the screen, drops the backend checkpoint,
+  // and marks the recording dismissed so it doesn't resurface as an
+  // "unfinished recording" banner on next launch.
+  const clearScreen = async () => {
+    setConfirmingClear(false);
+    if (audioPath) {
+      try {
+        // Drops the checkpoint and persists the dismissal, so the cleared
+        // transcript doesn't resurface as "unfinished" on next launch.
+        await invoke("dismiss_recording", { audioPath });
+      } catch {
+        // best-effort — still reset the local view
+      }
+      localStorage.setItem(DISMISSED_AUDIO_PATH_KEY, audioPath);
+    }
+    localStorage.removeItem(LAST_AUDIO_PATH_KEY);
+    setCleaned("");
+    setResult(null);
+    setAudioPath(null);
+    setCheckpointInfo(null);
+    setDiarizeNotice("");
+    setError("");
+    setStage("idle");
   };
 
   // The review step (Confirm) had no way back out — dropping a new file
@@ -353,10 +408,14 @@ export default function MainScreen() {
   const discardReview = async () => {
     if (audioPath) {
       try {
-        await invoke("discard_checkpoint", { audioPath });
+        // Dismiss rather than just discarding the checkpoint — otherwise an
+        // in-app recording whose transcript was discarded here comes back as
+        // an "unfinished recording" banner on every launch.
+        await invoke("dismiss_recording", { audioPath });
       } catch {
         // best-effort — falling through to reset local state regardless
       }
+      localStorage.setItem(DISMISSED_AUDIO_PATH_KEY, audioPath);
     }
     localStorage.removeItem(LAST_AUDIO_PATH_KEY);
     setResult(null);
@@ -435,20 +494,25 @@ export default function MainScreen() {
       <header className="app-header">
         <button
           className="btn-ghost"
-          onClick={() => setActivePanel(activePanel === "conversations" ? "none" : "conversations")}
+          onClick={() => setShowConversations((v) => !v)}
         >
-          {activePanel === "conversations" ? "Hide Conversations" : "Past Conversations"}
+          {showConversations ? "Hide Conversations" : "Past Conversations"}
         </button>
         <h1 className="app-title">Neemonik Orchestration</h1>
         <button
           className="btn-ghost"
-          onClick={() => setActivePanel(activePanel === "glossary" ? "none" : "glossary")}
+          onClick={() => setShowGlossary((v) => !v)}
         >
-          {activePanel === "glossary" ? "Hide Glossary" : "Glossary"}
+          {showGlossary ? "Hide Glossary" : "Glossary"}
         </button>
       </header>
 
       <div className="content-area">
+        {showConversations && (
+          <div className="side-panel side-panel-left">
+            <PastConversationsPanel />
+          </div>
+        )}
         <div className="left-panel" ref={leftPanelRef}>
         <div className="left-panel-inner">
           {checkpointInfo && stage === "idle" && !recording && (
@@ -467,6 +531,37 @@ export default function MainScreen() {
                 </button>
                 <button className="btn-ghost small" onClick={discardCheckpoint}>
                   Discard
+                </button>
+              </div>
+            </div>
+          )}
+
+          {audioPath && !checkpointInfo && stage === "idle" && !recording && (
+            <div className="resume-banner">
+              <div>
+                <p>Unfinished recording found</p>
+                <p className="drop-sub">
+                  {audioPath.split(/[\\/]/).pop()} — the audio is saved and ready to retry.
+                </p>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn-primary small" onClick={() => processAudio(audioPath)}>
+                  Retry Transcription
+                </button>
+                <button
+                  className="btn-ghost small"
+                  onClick={() => {
+                    localStorage.setItem(DISMISSED_AUDIO_PATH_KEY, audioPath);
+                    localStorage.removeItem(LAST_AUDIO_PATH_KEY);
+                    // DB-backed so the dismissal outlives this webview's
+                    // localStorage — otherwise the prompt returns on every
+                    // launch after a rebuild.
+                    invoke("dismiss_recording", { audioPath }).catch(() => {});
+                    setAudioPath(null);
+                  }}
+                  title="Hide this prompt without deleting the recording"
+                >
+                  Dismiss
                 </button>
               </div>
             </div>
@@ -562,9 +657,24 @@ export default function MainScreen() {
             <div className="error-box">
               <p>{error.replace(/.*needs-restart:\s*/, "")}</p>
               <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                {checkpointInfo && (
+                {/* A failure can happen before Whisper has produced enough
+                    work to create a checkpoint (for example while decoding
+                    or starting the model). The imported recording is already
+                    durable at that point, so always offer a retry against the
+                    same file instead of making the user record again. */}
+                {!error.includes("needs-restart:") && result && (
+                  <button className="btn-primary small" onClick={runCleanup}>
+                    Retry Cleanup
+                  </button>
+                )}
+                {!error.includes("needs-restart:") && !result && checkpointInfo && (
                   <button className="btn-primary small" onClick={() => processAudio(audioPath!)}>
                     Resume Transcription
+                  </button>
+                )}
+                {!error.includes("needs-restart:") && !result && !checkpointInfo && audioPath && (
+                  <button className="btn-primary small" onClick={() => processAudio(audioPath)}>
+                    Retry Transcription
                   </button>
                 )}
                 {error.includes("needs-restart:") && (
@@ -624,6 +734,13 @@ export default function MainScreen() {
                       Save
                     </button>
                   )}
+                  <button
+                    className={`${confirmingClear ? "btn-danger" : "btn-ghost"} small`}
+                    onClick={() => (confirmingClear ? clearScreen() : setConfirmingClear(true))}
+                    title="Clear this transcript from the screen (make sure it's saved or copied first)"
+                  >
+                    {confirmingClear ? "Really clear?" : "Clear"}
+                  </button>
                 </div>
               </div>
               {diarizeNotice && <p className="drop-sub" style={{ padding: "0 4px" }}>{diarizeNotice}</p>}
@@ -691,14 +808,9 @@ export default function MainScreen() {
         </div>
         </div>
 
-        {activePanel === "glossary" && (
-          <div className="right-panel">
+        {showGlossary && (
+          <div className="side-panel side-panel-right">
             <GlossaryPanel />
-          </div>
-        )}
-        {activePanel === "conversations" && (
-          <div className="right-panel">
-            <PastConversationsPanel />
           </div>
         )}
       </div>
