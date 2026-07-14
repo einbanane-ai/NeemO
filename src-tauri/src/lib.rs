@@ -903,6 +903,10 @@ fn export_meeting_txt(id: i64, state: State<AppState>) -> Result<String, String>
 #[derive(Deserialize)]
 struct AskRequest {
     question: String,
+    // When present and non-empty, restricts the search to these meetings
+    // (the frontend's scope picker); absent/empty means all meetings.
+    #[serde(default)]
+    meeting_ids: Option<Vec<i64>>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -929,7 +933,15 @@ struct AskHistoryEntry {
 
 const TOP_K: usize = 4;
 const MIN_SIMILARITY: f32 = 0.35;
-const MAX_CONTEXT_CHARS_PER_MEETING: usize = 3000;
+// Full chunk size — truncating below it can cut off the very passage that
+// made the chunk match. The ask call raises its llama context window to fit
+// TOP_K full excerpts (see ASK_COMPLETION_OPTIONS).
+const MAX_CONTEXT_CHARS_PER_MEETING: usize = embeddings::CHUNK_MAX_CHARS;
+
+// ~16K prompt chars of excerpts ≈ 4K tokens, plus instructions and a bounded
+// answer — the default 8192 window could overflow mid-generation.
+const ASK_COMPLETION_OPTIONS: llm::CompletionOptions =
+    llm::CompletionOptions { context_size: 12288, max_tokens: 2048 };
 
 /// Consonants-only fingerprint of a word ("brayden" → "brdn"). Dense
 /// embeddings are weakest exactly on proper names, and Whisper spells names
@@ -941,17 +953,46 @@ fn consonant_skeleton(word: &str) -> String {
         .collect()
 }
 
+/// The question's distinctive terms — lowercased, with function words and
+/// duplicates dropped — paired with their consonant skeletons.
+fn distinctive_terms(question: &str) -> Vec<(String, String)> {
+    const COMMON: &[&str] = &[
+        "what", "were", "when", "where", "which", "that", "this", "with", "from",
+        "have", "does", "will", "would", "could", "should", "about", "there",
+        "them", "they", "their", "then", "than", "been", "being", "meeting",
+        "anything", "something", "relevant", "related", "regarding", "mention",
+        "mentioned", "discussed",
+    ];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut terms = Vec::new();
+    for term in question.split(|c: char| !c.is_alphanumeric()) {
+        let t = term.to_lowercase();
+        if t.len() < 4 || COMMON.contains(&t.as_str()) || !seen.insert(t.clone()) {
+            continue;
+        }
+        let skel = consonant_skeleton(&t);
+        terms.push((t, skel));
+    }
+    terms
+}
+
+fn word_matches_term(word_lower: &str, term: &str, term_skel: &str) -> bool {
+    word_lower == term
+        || (word_lower.len() >= 4
+            && term_skel.len() >= 3
+            && consonant_skeleton(word_lower) == term_skel)
+}
+
 /// Small additive boost when a chunk literally contains the question's
 /// distinctive terms (exact or consonant-skeleton match). Capped well below
 /// typical cosine gaps so it nudges near-ties — a name-dropping chunk past
 /// a thematically-similar one — without letting keyword spam outrank
 /// semantics.
 fn lexical_bonus(question: &str, chunk_text: &str) -> f32 {
-    const COMMON: &[&str] = &[
-        "what", "were", "when", "where", "which", "that", "this", "with", "from",
-        "have", "does", "will", "would", "could", "should", "about", "there",
-        "them", "they", "their", "then", "than", "been", "being", "meeting",
-    ];
+    let terms = distinctive_terms(question);
+    if terms.is_empty() {
+        return 0.0;
+    }
     let chunk_lower = chunk_text.to_lowercase();
     let skeletons: std::collections::HashSet<String> = chunk_lower
         .split(|c: char| !c.is_alphanumeric())
@@ -960,41 +1001,168 @@ fn lexical_bonus(question: &str, chunk_text: &str) -> f32 {
         .filter(|s| s.len() >= 3)
         .collect();
 
-    let mut matched = 0;
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for term in question.split(|c: char| !c.is_alphanumeric()) {
-        let t = term.to_lowercase();
-        if t.len() < 4 || COMMON.contains(&t.as_str()) || !seen.insert(t.clone()) {
-            continue;
-        }
-        let skel = consonant_skeleton(&t);
-        if chunk_lower.contains(&t) || (skel.len() >= 3 && skeletons.contains(&skel)) {
-            matched += 1;
-        }
-    }
+    let matched = terms
+        .iter()
+        .filter(|(t, skel)| {
+            chunk_lower.contains(t) || (skel.len() >= 3 && skeletons.contains(skel))
+        })
+        .count();
     (matched as f32 * 0.06).min(0.12)
 }
 
-/// System prompt for the knowledge-base answer step. Two behaviors matter
-/// beyond the obvious grounding rules: the model must synthesize across ALL
-/// excerpts (7B models tend to latch onto one and ignore the rest), and it
-/// must treat spelling variants of names as the same person — these are
-/// voice transcripts, so the same "Sara" can surface as "Sarah" in another
-/// meeting, and the user's question will match at most one of them.
-fn build_kb_system_prompt(context: &str) -> String {
-    format!(
+/// Wraps every word in `text` that matches one of the question's
+/// distinctive terms (exactly or by consonant skeleton) in **…** markers.
+/// A 7B model reliably attends to visible markers where a prose instruction
+/// to "check every excerpt" gets ignored — without this it would answer
+/// "no mention of Brayden" with the Braden passage sitting in its context.
+fn highlight_matches(question: &str, text: &str) -> String {
+    let terms = distinctive_terms(question);
+    if terms.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if !word.is_empty() {
+            let lower = word.to_lowercase();
+            let hit = terms.iter().any(|(t, s)| word_matches_term(&lower, t, s));
+            if hit {
+                out.push_str("**");
+                out.push_str(word);
+                out.push_str("**");
+            } else {
+                out.push_str(word);
+            }
+            word.clear();
+        }
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// Sentence-bounded windows around every matched term in `text`. Extracted
+/// deterministically and quoted back to the model as "Key lines": the 7B
+/// answer model repeatedly overlooked a single name mention buried
+/// mid-excerpt even when the word was visually highlighted — handing it the
+/// exact sentences removes the needle-in-haystack step entirely.
+fn extract_key_lines(question: &str, text: &str) -> Vec<String> {
+    let terms = distinctive_terms(question);
+    if terms.is_empty() {
+        return vec![];
+    }
+
+    // Byte ranges of matched words.
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    let mut word = String::new();
+    let mut wstart = 0usize;
+    let mut check = |word: &mut String, start: usize, end: usize, hits: &mut Vec<(usize, usize)>| {
+        if !word.is_empty() {
+            let lower = word.to_lowercase();
+            if terms.iter().any(|(t, s)| word_matches_term(&lower, t, s)) {
+                hits.push((start, end));
+            }
+            word.clear();
+        }
+    };
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            if word.is_empty() {
+                wstart = i;
+            }
+            word.push(c);
+        } else {
+            check(&mut word, wstart, i, &mut hits);
+        }
+    }
+    check(&mut word, wstart, text.len(), &mut hits);
+
+    // Expand each hit to its surrounding sentence, capped so a run-on
+    // transcript sentence can't blow up the prompt.
+    let snap_fwd = |mut i: usize| {
+        while i < text.len() && !text.is_char_boundary(i) {
+            i += 1;
+        }
+        i.min(text.len())
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut last_end = 0usize;
+    for (s, e) in hits {
+        if s < last_end {
+            continue; // overlaps the previous window — already covered
+        }
+        let sentence_start = text[..s].rfind(['.', '?', '!', '\n']).map(|p| p + 1).unwrap_or(0);
+        let sentence_end = text[e..]
+            .find(['.', '?', '!', '\n'])
+            .map(|p| e + p + 1)
+            .unwrap_or(text.len());
+        let from = snap_fwd(sentence_start.max(s.saturating_sub(150)));
+        let to = snap_fwd(sentence_end.min(e + 250));
+        let line = text[from..to].trim();
+        if !line.is_empty() {
+            lines.push(line.to_string());
+        }
+        last_end = to;
+        if lines.len() >= 3 {
+            break;
+        }
+    }
+    lines
+}
+
+/// Assembles the full system prompt for the answer step from the selected
+/// (label, created_at, chunk) excerpts.
+///
+/// Structure matters more than wording for the 7B answer model, which
+/// repeatedly overlooked a single name mention buried mid-excerpt no matter
+/// how the instructions were phrased: matched terms are visually marked in
+/// the excerpts (highlight_matches), and the sentences containing them are
+/// re-quoted in a numbered list at the END of the prompt — the position the
+/// model attends to most — with an explicit obligation to address each one.
+fn build_kb_prompt(question: &str, selected: &[(String, String, String)]) -> String {
+    let mut parts = Vec::new();
+    let mut quotes: Vec<String> = Vec::new();
+    for (label, created_at, chunk) in selected {
+        let excerpt = truncate_chars(chunk, MAX_CONTEXT_CHARS_PER_MEETING);
+        parts.push(format!(
+            "[Meeting: \"{label}\" — {created_at}]\n{}",
+            highlight_matches(question, &excerpt)
+        ));
+        for line in extract_key_lines(question, &excerpt) {
+            quotes.push(format!("{}. From \"{label}\": \"{line}\"", quotes.len() + 1));
+        }
+    }
+
+    let mut prompt = format!(
         "You are a helpful assistant answering questions about the user's saved meeting \
-         transcripts. Use only the meeting excerpts below as context. Check every excerpt — \
-         relevant details are often spread across several meetings — and combine everything \
-         you find into one answer. When you reference a meeting, refer to it by its exact \
-         label in quotes. These are voice transcripts, so names and terms may be spelled \
-         inconsistently between meetings (the same person might appear as \"Sara\" in one \
-         and \"Sarah\" in another); treat close spelling variants as the same person or \
-         thing. When asked about someone's follow-ups, action items, or commitments, \
-         include anything that person said they would do, planned to do, or were asked to \
-         do, and name the meeting each item came from. If none of the excerpts contain the \
-         answer, say so clearly — do not make anything up.\n\n{context}"
-    )
+         transcripts. Use only the meeting excerpts below as context. Words matching the \
+         question's key terms are marked like **this** (write them without the markers in \
+         your answer). Refer to meetings by their exact labels in quotes. These are voice \
+         transcripts, so names and terms may be spelled inconsistently between meetings \
+         (the same person might appear as \"Sara\" in one and \"Sarah\" in another); treat \
+         close spelling variants as the same person or thing. When asked about someone's \
+         follow-ups, action items, or commitments, count anything they said they would \
+         do, planned to do, or were asked to do — stated plans and intentions ARE \
+         follow-ups. If none of the excerpts contain the answer, say so clearly — do not \
+         make anything up.\n\n{}",
+        parts.join("\n\n---\n\n")
+    );
+    if !quotes.is_empty() {
+        prompt.push_str(
+            "\n\n---\n\nDirect quotes from the excerpts above that contain the question's \
+             key terms. Your answer must address every quote in this list, saying what \
+             each one means for the question:\n",
+        );
+        prompt.push_str(&quotes.join("\n"));
+    }
+    prompt
 }
 
 /// Rank meetings by their best-scoring chunk (hybrid: cosine similarity +
@@ -1060,10 +1228,21 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
             let _ = database::save_ask_history(&db, &req.question, &resp.answer, &citations_json);
         };
 
-        let all_chunks: Vec<(i64, i64, String, Vec<u8>)> = {
+        let mut all_chunks: Vec<(i64, i64, String, Vec<u8>)> = {
             let db = state.db.lock().unwrap();
             database::get_all_chunks(&db).map_err(|e| e.to_string())?
         };
+        if let Some(ids) = req.meeting_ids.as_ref().filter(|ids| !ids.is_empty()) {
+            all_chunks.retain(|(meeting_id, ..)| ids.contains(meeting_id));
+            if all_chunks.is_empty() {
+                let resp = AskResponse {
+                    answer: "The selected meetings aren't indexed for search yet. Give it a moment and ask again.".into(),
+                    citations: vec![],
+                };
+                save_history(&resp);
+                return Ok(resp);
+            }
+        }
 
         if all_chunks.is_empty() {
             let has_meetings = {
@@ -1102,7 +1281,7 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
         }
 
         let db = state.db.lock().unwrap();
-        let mut context_parts = Vec::new();
+        let mut selected = Vec::new();
         let mut citations = Vec::new();
         for (id, score, chunk_index) in &scored {
             let meeting = database::get_meeting(&db, *id).map_err(|e| e.to_string())?;
@@ -1110,26 +1289,27 @@ async fn ask_knowledge_base(req: AskRequest, app: tauri::AppHandle) -> Result<As
             // transcript — the relevant part of a long meeting is rarely
             // its first few minutes.
             let chunk = database::get_chunk_text(&db, *id, *chunk_index).map_err(|e| e.to_string())?;
-            let excerpt = truncate_chars(&chunk, MAX_CONTEXT_CHARS_PER_MEETING);
-            context_parts.push(format!(
-                "[Meeting: \"{}\" — {}]\n{}",
-                meeting.label, meeting.created_at, excerpt
-            ));
+            selected.push((meeting.label.clone(), meeting.created_at.clone(), chunk));
             citations.push(MeetingCitation { id: *id, label: meeting.label, similarity: *score });
         }
         drop(db);
 
-        let system_prompt = build_kb_system_prompt(&context_parts.join("\n\n---\n\n"));
+        let system_prompt = build_kb_prompt(&req.question, &selected);
 
         let llama_pid_store = state.llama_pid.clone();
         let app_for_tok = app.clone();
         let answer = llm::complete(
             &llama_bin, &llama_model, &system_prompt, &req.question,
             llama_pid_store,
-            llm::CompletionOptions::default(),
+            ASK_COMPLETION_OPTIONS,
             move |chunk| { app_for_tok.emit("kb-token", chunk).ok(); },
             |_| {},
         ).map_err(|e| e.to_string())?;
+
+        // The model tends to echo the **term** highlight markers from the
+        // context despite instructions; the answer renders as plain text in
+        // the UI, so strip them rather than show literal asterisks.
+        let answer = answer.replace("**", "");
 
         let resp = AskResponse { answer, citations };
         save_history(&resp);
@@ -1389,14 +1569,13 @@ mod kb_search_tests {
             // manually with llama-completion.
             if let Ok(dump) = std::env::var("NEEMO_TEST_DUMP_CONTEXT") {
                 if q == &queries[0] {
-                    let mut parts = Vec::new();
+                    let mut selected = Vec::new();
                     for (mid, _s, ci) in ranked.iter().take(crate::TOP_K) {
                         let m = database::get_meeting(&conn, *mid).unwrap();
                         let chunk = database::get_chunk_text(&conn, *mid, *ci).unwrap();
-                        let excerpt = crate::truncate_chars(&chunk, crate::MAX_CONTEXT_CHARS_PER_MEETING);
-                        parts.push(format!("[Meeting: \"{}\" — {}]\n{}", m.label, m.created_at, excerpt));
+                        selected.push((m.label, m.created_at, chunk));
                     }
-                    let system_prompt = crate::build_kb_system_prompt(&parts.join("\n\n---\n\n"));
+                    let system_prompt = crate::build_kb_prompt(q, &selected);
                     std::fs::write(&dump, system_prompt).unwrap();
                 }
             }
@@ -1436,5 +1615,40 @@ mod lexical_bonus_tests {
         let chunk = "orbital guardian campaign catalog quarterly followups";
         let q = "orbital guardian campaign catalog quarterly followups status";
         assert!(lexical_bonus(q, chunk) <= 0.12 + f32::EPSILON);
+    }
+
+    #[test]
+    fn highlight_marks_exact_and_variant_matches() {
+        let out = crate::highlight_matches(
+            "What were the followups for Brayden?",
+            "And then, Braden, I was thinking we craft those notes.",
+        );
+        assert!(out.contains("**Braden**"), "got: {out}");
+        assert!(!out.contains("**thinking**"));
+    }
+
+    #[test]
+    fn highlight_preserves_text_and_handles_no_terms() {
+        let text = "Nothing distinctive here.";
+        assert_eq!(crate::highlight_matches("so it is?", text), text);
+        let out = crate::highlight_matches("Brayden?", "Braden's update — done.");
+        assert_eq!(out.replace("**", ""), "Braden's update — done.");
+    }
+
+    #[test]
+    fn key_lines_extract_the_matching_sentence() {
+        let text = "We opened with introductions. And then, Braden, I was thinking we \
+                    craft those notes into an account plan type document. Next topic was budget.";
+        let lines = crate::extract_key_lines("What were the followups for Brayden?", text);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("craft those notes"), "{lines:?}");
+        assert!(!lines[0].contains("budget"));
+    }
+
+    #[test]
+    fn key_lines_empty_without_matches_and_capped_on_many() {
+        assert!(crate::extract_key_lines("Brayden?", "No names in this text at all.").is_empty());
+        let many = "Braden did a thing. ".repeat(10);
+        assert!(crate::extract_key_lines("Brayden?", &many).len() <= 3);
     }
 }

@@ -9,6 +9,10 @@ export default function PastConversationsPanel() {
   const [renameValue, setRenameValue] = useState("");
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
+  // Two-step ask: the first Enter opens a scope picker (choose meetings or
+  // search everything); the second Enter actually searches.
+  const [scopeChoosing, setScopeChoosing] = useState(false);
+  const [scopeIds, setScopeIds] = useState<Set<number>>(new Set());
   const [askResult, setAskResult] = useState<AskResponse | null>(null);
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [error, setError] = useState("");
@@ -79,17 +83,37 @@ export default function PastConversationsPanel() {
     load();
   };
 
+  const toggleScope = (id: number) => {
+    setScopeIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const ask = async () => {
-    if (!question.trim()) return;
+    if (!question.trim() || asking) return;
+    // First Enter: pause and offer to scope the search. Second Enter (or
+    // the picker's Search button) actually runs it — against the selected
+    // meetings, or all of them when nothing is selected.
+    if (!scopeChoosing) {
+      setScopeChoosing(true);
+      setAskResult(null);
+      return;
+    }
+    setScopeChoosing(false);
     setAsking(true);
     setError("");
     try {
-      const res = await invoke<AskResponse>("ask_knowledge_base", { req: { question } });
+      const meeting_ids = scopeIds.size > 0 ? [...scopeIds] : null;
+      const res = await invoke<AskResponse>("ask_knowledge_base", { req: { question, meeting_ids } });
       setAskResult(res);
     } catch (e) {
       setError(String(e));
     } finally {
       setAsking(false);
+      setScopeIds(new Set());
     }
   };
 
@@ -124,6 +148,41 @@ export default function PastConversationsPanel() {
           {showHistory ? "Hide History" : "History"}
         </button>
       </div>
+
+      {scopeChoosing && (
+        <div className="ask-scope">
+          <p className="ask-scope-hint">
+            Press <strong>Enter</strong> again to search all meetings — or pick specific
+            ones below first.
+          </p>
+          <div className="ask-scope-list">
+            {meetings.map((m) => (
+              <label key={m.id} className="ask-scope-item">
+                <input
+                  type="checkbox"
+                  checked={scopeIds.has(m.id)}
+                  onChange={() => toggleScope(m.id)}
+                />
+                <span>{m.label}</span>
+              </label>
+            ))}
+          </div>
+          <div className="form-actions">
+            <button className="btn-primary small" onClick={ask}>
+              {scopeIds.size > 0 ? `Search ${scopeIds.size} selected` : "Search all meetings"}
+            </button>
+            <button
+              className="btn-ghost small"
+              onClick={() => {
+                setScopeChoosing(false);
+                setScopeIds(new Set());
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {showHistory && (
         <div className="ask-history">
