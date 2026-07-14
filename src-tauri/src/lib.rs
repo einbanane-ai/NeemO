@@ -1140,13 +1140,16 @@ fn build_kb_prompt(question: &str, selected: &[(String, String, String)]) -> Str
         }
     }
 
+    // No example names in these instructions: the model leaked an earlier
+    // illustrative "Sara"/"Sarah" into an answer as if she were a real
+    // meeting attendee. Only ever name people who appear in the excerpts.
     let mut prompt = format!(
         "You are a helpful assistant answering questions about the user's saved meeting \
-         transcripts. Use only the meeting excerpts below as context. Words matching the \
-         question's key terms are marked like **this** (write them without the markers in \
-         your answer). Refer to meetings by their exact labels in quotes. These are voice \
-         transcripts, so names and terms may be spelled inconsistently between meetings \
-         (the same person might appear as \"Sara\" in one and \"Sarah\" in another); treat \
+         transcripts. Use only the meeting excerpts below as context, and only mention \
+         people whose names actually appear in them. Words matching the question's key \
+         terms are marked like **this** (write them without the markers in your answer). \
+         Refer to meetings by their exact labels in quotes. These are voice transcripts, \
+         so the same name may be spelled slightly differently between meetings; treat \
          close spelling variants as the same person or thing. When asked about someone's \
          follow-ups, action items, or commitments, count anything they said they would \
          do, planned to do, or were asked to do — stated plans and intentions ARE \
@@ -1157,8 +1160,9 @@ fn build_kb_prompt(question: &str, selected: &[(String, String, String)]) -> Str
     if !quotes.is_empty() {
         prompt.push_str(
             "\n\n---\n\nDirect quotes from the excerpts above that contain the question's \
-             key terms. Your answer must address every quote in this list, saying what \
-             each one means for the question:\n",
+             key terms. Base your answer on these: report what each substantive quote \
+             says (who said or did what), and where a quote is only a passing mention, \
+             say that briefly rather than reading meaning into it:\n",
         );
         prompt.push_str(&quotes.join("\n"));
     }
