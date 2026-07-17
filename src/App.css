@@ -294,6 +294,22 @@ body {
 }
 .resume-banner p:first-child { font-weight: 600; }
 
+.unfinished-list { display: block; }
+.unfinished-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.unfinished-row .drop-sub {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
 /* ── Review Banner ───────────────────────── */
 .review-banner {
   display: flex;

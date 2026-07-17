@@ -534,6 +534,44 @@ fn discard_checkpoint(audio_path: String, state: State<AppState>) -> Result<(), 
     database::delete_checkpoint(&db, &audio_path).map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct UnfinishedTranscription {
+    audio_path: String,
+    stage: String,
+    percent_done: f64,
+}
+
+/// All live checkpoints, so work switched away from (the user can start a
+/// new transcription at any stage) stays resumable from the UI instead of
+/// only via the single last-file slot the frontend remembers.
+#[tauri::command]
+fn list_unfinished_transcriptions(
+    state: State<AppState>,
+) -> Result<Vec<UnfinishedTranscription>, String> {
+    let db = state.db.lock().unwrap();
+    let rows = database::list_checkpoints(&db).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|cp| {
+            let percent_done = if cp.stage == "cleanup" {
+                100.0
+            } else {
+                match (cp.resume_from_ms, cp.total_duration_ms) {
+                    (Some(resume), Some(total)) if total > 0 => {
+                        (resume as f64 / total as f64 * 100.0).clamp(0.0, 99.0)
+                    }
+                    _ => 0.0,
+                }
+            };
+            UnfinishedTranscription {
+                audio_path: cp.audio_path,
+                stage: cp.stage,
+                percent_done,
+            }
+        })
+        .collect())
+}
+
 // ── Speaker diarization ───────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -756,6 +794,11 @@ struct SaveMeetingRequest {
     cleaned_text: String,
     uncertain_count: i64,
     word_count: i64,
+    // Auto-saves (switching to a new transcription mid-work) must not stall
+    // behind a multi-minute LLM summary — they skip it; the meeting just has
+    // no summary, like when llama isn't set up.
+    #[serde(default)]
+    skip_summary: bool,
 }
 
 #[tauri::command]
@@ -798,7 +841,7 @@ async fn save_meeting(
         // embedding above — never block a save on this.
         let llama_bin = llama_bin_path(dir);
         let llama_model = llama_model_path(dir);
-        let (summary, action_items) = if llama_bin.exists() && llama_model.exists() {
+        let (summary, action_items) = if !req.skip_summary && llama_bin.exists() && llama_model.exists() {
             app.emit("save-progress", ProgressEvent {
                 stage: "summarizing".into(),
                 percent: 50,
@@ -1442,6 +1485,7 @@ pub fn run() {
             get_latest_unsaved_recording,
             dismiss_recording,
             is_recording_dismissed,
+            list_unfinished_transcriptions,
             get_glossary,
             add_glossary_entry,
             update_glossary_entry,

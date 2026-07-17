@@ -157,7 +157,15 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
           <span key={si} className="segment">
             {seg.tokens.map((tok, ti) => {
               const key = `${si}-${ti}`;
-              const display = key in corrections ? corrections[key] : tok.text;
+              // A word's leading space lives in its token text (tokens are
+              // joined with no separator) — corrections are stored trimmed,
+              // so put the space back or the word glues to its neighbor.
+              const display =
+                key in corrections
+                  ? corrections[key] && /^\s/.test(tok.text)
+                    ? ` ${corrections[key]}`
+                    : corrections[key]
+                  : tok.text;
               const corrected = key in corrections;
               return (
                 <span

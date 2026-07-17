@@ -11,6 +11,7 @@ import type { TranscriptionResult, DiarizationResponse, DiarizedSegment } from "
 
 type Stage = "idle" | "transcribing" | "reviewing" | "cleaning" | "done" | "error";
 type CheckpointInfo = { stage: string; percent_done: number };
+type UnfinishedItem = { audio_path: string; stage: string; percent_done: number };
 
 const LAST_AUDIO_PATH_KEY = "neemo-last-audio-path";
 const DISMISSED_AUDIO_PATH_KEY = "neemo-dismissed-audio-path";
@@ -47,6 +48,19 @@ export default function MainScreen() {
   const stoppedRef = useRef(false);
   const leftPanelRef = useRef<HTMLDivElement>(null);
   const [showScrollHint, setShowScrollHint] = useState(false);
+  const [unfinished, setUnfinished] = useState<UnfinishedItem[]>([]);
+  const [autoSaving, setAutoSaving] = useState(false);
+
+  // Live snapshot for prepareForNewWork, which runs inside drop/click
+  // handlers whose closures may hold stale state.
+  const workRef = useRef({ stage, result, cleaned, audioPath });
+  useEffect(() => {
+    workRef.current = { stage, result, cleaned, audioPath };
+  });
+  // The in-flight transcription/cleanup promise, so switching away can wait
+  // for an aborted run to unwind — the backend abort flag is global, and
+  // starting a new run immediately would reset it before the old run saw it.
+  const inFlightRef = useRef<Promise<unknown> | null>(null);
 
   // The transcript panel can grow well past the viewport with no visible
   // cue that it scrolls (macOS hides the scrollbar until you touch it) — a
@@ -152,13 +166,13 @@ export default function MainScreen() {
           setDragOver(false);
         } else if (event.payload.type === "drop") {
           setDragOver(false);
-          // A drop while a previous file is still transcribing/cleaning
-          // used to fire a second concurrent processAudio() — the two runs'
-          // state updates and streamed LLM tokens interleaved, showing the
-          // old file's cleanup output bleeding into the new file's screen.
+          // Dropping mid-run is allowed: switchToFile stops the current run
+          // (keeping its checkpoint) and auto-saves an unsaved transcript
+          // before starting the new file — never two concurrent runs, whose
+          // interleaved state updates used to bleed into each other.
           if (canDropRef.current) {
             const paths = (event.payload as { type: "drop"; paths: string[] }).paths;
-            if (paths && paths.length > 0) processAudio(paths[0]);
+            if (paths && paths.length > 0) switchToFile(paths[0]);
           }
         }
       })
@@ -169,14 +183,14 @@ export default function MainScreen() {
   const handlePickFile = async () => {
     try {
       const path = await invoke<string | null>("pick_audio_file");
-      if (path) processAudio(path);
+      if (path) switchToFile(path);
     } catch (e) {
       setError(String(e));
       setStage("error");
     }
   };
 
-  const processAudio = useCallback(async (path: string) => {
+  const processAudioInner = useCallback(async (path: string) => {
     setAudioPath(path);
     setError("");
     setCleaned("");
@@ -229,7 +243,17 @@ export default function MainScreen() {
     }
   }, []);
 
-  const runCleanup = useCallback(async () => {
+  // Records the run in inFlightRef so a switch-away can await its unwinding.
+  const processAudio = useCallback(
+    (path: string) => {
+      const run = processAudioInner(path);
+      inFlightRef.current = run;
+      return run;
+    },
+    [processAudioInner]
+  );
+
+  const runCleanupInner = useCallback(async () => {
     if (!result || !audioPath) return;
     setStage("cleaning");
     const uncertainWords = [
@@ -271,6 +295,12 @@ export default function MainScreen() {
     }
   }, [result, audioPath]);
 
+  const runCleanup = useCallback(() => {
+    const run = runCleanupInner();
+    inFlightRef.current = run;
+    return run;
+  }, [runCleanupInner]);
+
   const stopTranscription = async () => {
     stoppedRef.current = true;
     setStopping(true);
@@ -282,8 +312,96 @@ export default function MainScreen() {
     }
   };
 
+  const refreshUnfinished = useCallback(() => {
+    invoke<UnfinishedItem[]>("list_unfinished_transcriptions")
+      .then(setUnfinished)
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    refreshUnfinished();
+  }, [refreshUnfinished, stage, audioPath, checkpointInfo]);
+
+  // The user can start a new transcription at any stage without losing the
+  // current one: a running whisper/cleanup pass is stopped (its chunk
+  // checkpoint stays in the DB and shows under "Unfinished transcriptions"),
+  // and a finished-but-unsaved transcript is auto-saved as a meeting first.
+  const prepareForNewWork = async () => {
+    const busy =
+      workRef.current.stage === "transcribing" || workRef.current.stage === "cleaning";
+    if (busy) {
+      stoppedRef.current = true;
+      setStopping(true);
+      try {
+        await invoke("abort_transcription");
+      } catch {
+        // best-effort
+      }
+      // Wait for the aborted run to unwind — it writes its final checkpoint
+      // (or falls back to "reviewing") on the way out, and the backend abort
+      // flag must not be reset by the next run before then.
+      try {
+        await inFlightRef.current;
+      } catch {
+        // the run's own catch block already handled the stage transition
+      }
+      setStopping(false);
+    }
+    // A stale true here would make the next run's real failure look like a
+    // deliberate Stop and silently swallow its error.
+    stoppedRef.current = false;
+
+    const { result: cur, cleaned: curCleaned, audioPath: curPath, stage: curStage } =
+      workRef.current;
+    if (!cur) return;
+    setAutoSaving(true);
+    try {
+      const totalWords = cur.segments.flatMap((s) => s.tokens).length;
+      await invoke("save_meeting", {
+        req: {
+          label: `${new Date().toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} (auto-saved)`,
+          created_at: new Date().toISOString(),
+          audio_path: curPath,
+          raw_text: cur.raw_text,
+          // Mid-cleanup output is a half-finished stream — only keep cleaned
+          // text that actually completed.
+          cleaned_text: (curStage === "done" && curCleaned) || cur.raw_text,
+          uncertain_count: cur.uncertain_count,
+          word_count: totalWords,
+          skip_summary: true,
+        },
+      });
+      if (curPath) {
+        // The transcript now lives as a meeting — drop the checkpoint so the
+        // file doesn't also resurface as "unfinished".
+        await invoke("dismiss_recording", { audioPath: curPath }).catch(() => {});
+      }
+    } finally {
+      setAutoSaving(false);
+    }
+  };
+
+  const switchToFile = async (path: string) => {
+    try {
+      await prepareForNewWork();
+    } catch (e) {
+      // Auto-save failed — keep the current transcript on screen rather
+      // than losing it to the switch.
+      setError(`Couldn't auto-save the current transcript: ${e}`);
+      setStage("error");
+      return;
+    }
+    processAudio(path);
+  };
+
+  const dismissUnfinished = async (path: string) => {
+    await invoke("dismiss_recording", { audioPath: path }).catch(() => {});
+    refreshUnfinished();
+  };
+
   const isProcessing = stage === "transcribing" || stage === "cleaning";
-  const canDrop = !isProcessing && !recording;
+  // Drops are allowed even mid-run now — switchToFile stops the current run
+  // safely first. Only an active mic recording still blocks them.
+  const canDrop = !recording;
   // The native drop listener is registered once on mount, so it can't close
   // over the current `canDrop` value directly — a ref keeps it current.
   const canDropRef = useRef(canDrop);
@@ -292,6 +410,19 @@ export default function MainScreen() {
   }, [canDrop]);
 
   const startRecording = async () => {
+    try {
+      await prepareForNewWork();
+    } catch (e) {
+      setError(`Couldn't auto-save the current transcript: ${e}`);
+      setStage("error");
+      return;
+    }
+    // Whatever was on screen is stopped/saved now — start the recording UI
+    // from a clean slate.
+    setResult(null);
+    setCleaned("");
+    setCheckpointInfo(null);
+    setStage("idle");
     try {
       await invoke("plugin:mic-recorder|start_recording");
       setError("");
@@ -567,10 +698,49 @@ export default function MainScreen() {
             </div>
           )}
 
+          {/* Transcriptions switched away from mid-run — every live
+              checkpoint except the file already covered by the banners
+              above stays resumable from here. */}
+          {unfinished.filter((u) => u.audio_path !== audioPath).length > 0 && !recording && (
+            <div className="resume-banner unfinished-list">
+              <div style={{ width: "100%" }}>
+                <p>Unfinished transcriptions</p>
+                {unfinished
+                  .filter((u) => u.audio_path !== audioPath)
+                  .map((u) => (
+                    <div key={u.audio_path} className="unfinished-row">
+                      <span className="drop-sub">
+                        {u.audio_path.split(/[\\/]/).pop()} —{" "}
+                        {u.stage === "cleanup"
+                          ? "transcribed, ready to clean up"
+                          : `about ${Math.round(u.percent_done)}% transcribed`}
+                      </span>
+                      <button className="btn-primary small" onClick={() => switchToFile(u.audio_path)}>
+                        Resume
+                      </button>
+                      <button
+                        className="btn-ghost small"
+                        onClick={() => dismissUnfinished(u.audio_path)}
+                        title="Hide this unfinished transcription (the audio stays on disk)"
+                      >
+                        Discard
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {autoSaving && (
+            <div className="resume-banner">
+              <p>Auto-saving current transcript…</p>
+            </div>
+          )}
+
           {/* Drop zone */}
           <div
             className={`drop-zone ${isProcessing ? "processing" : ""} ${dragOver ? "drag-over" : ""} ${recording ? "recording" : ""}`}
-            onClick={canDrop && !recording ? handlePickFile : undefined}
+            onClick={!isProcessing && !recording ? handlePickFile : undefined}
           >
             {recording && (
               <>
@@ -768,7 +938,12 @@ export default function MainScreen() {
                     return {
                       ...seg,
                       tokens: seg.tokens.map((t, ti) =>
-                        ti !== tokIdx ? t : { ...t, text: corrected }
+                        ti !== tokIdx
+                          ? t
+                          : // Tokens are joined with no separator, so a word's
+                            // leading space lives in its text — losing it here
+                            // would glue the correction to the previous word.
+                            { ...t, text: corrected && /^\s/.test(t.text) ? ` ${corrected}` : corrected }
                       ),
                     };
                   });
@@ -790,7 +965,12 @@ export default function MainScreen() {
                 setCleaned((prev) =>
                   prev
                     ? prev
-                        .replace(new RegExp(`\\b${original}\\b`, "gi"), corrected)
+                        .replace(
+                          // Merged words can carry punctuation ("Appfit,"),
+                          // which would blow up an unescaped RegExp.
+                          new RegExp(`\\b${original.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi"),
+                          corrected
+                        )
                         .replace(/[ \t]{2,}/g, " ")
                         .replace(/\s+([,.;:!?])/g, "$1")
                         .trim()

@@ -413,6 +413,36 @@ pub fn delete_checkpoint(conn: &Connection, audio_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Every live (non-dismissed) checkpoint — the user can switch to a new
+/// transcription at any point, so unfinished ones need to stay discoverable
+/// beyond the single "last file" slot the frontend remembers.
+pub struct CheckpointSummary {
+    pub audio_path: String,
+    pub stage: String,
+    pub resume_from_ms: Option<i64>,
+    pub total_duration_ms: Option<i64>,
+}
+
+pub fn list_checkpoints(conn: &Connection) -> Result<Vec<CheckpointSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT audio_path, stage, resume_from_ms, total_duration_ms FROM checkpoints
+         WHERE audio_path NOT IN (SELECT audio_path FROM dismissed_recordings)
+         ORDER BY created_at DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CheckpointSummary {
+                audio_path: row.get(0)?,
+                stage: row.get(1)?,
+                resume_from_ms: row.get(2)?,
+                total_duration_ms: row.get(3)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
 /// Marks a recording as "stop prompting me about this" — the resume/retry
 /// banner heuristics treat any unsaved recording (or live checkpoint) as
 /// unfinished work, and a user who deliberately walked away from one needs

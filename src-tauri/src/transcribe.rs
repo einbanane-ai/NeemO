@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
+    WhisperContextParameters,
+};
 
 const UNCERTAIN_THRESHOLD: f32 = 0.70;
 
@@ -88,6 +91,78 @@ const GPU_RETRY_DELAY_MS: u64 = 2000;
 // Matches audio::TARGET_SAMPLE_RATE — samples handed to whisper are always
 // resampled to 16kHz mono before they get here.
 const SAMPLE_RATE_HZ: i64 = 16_000;
+
+// whisper.cpp's tuned DTW alignment heads for large-v3-turbo (its
+// g_aheads_large_v3_turbo table) — whisper-rs 0.13's DtwModelPreset enum
+// predates the turbo model, so the heads are passed as a custom list.
+const LARGE_V3_TURBO_AHEADS: [whisper_rs::whisper_rs_sys::whisper_ahead; 6] = [
+    whisper_rs::whisper_rs_sys::whisper_ahead { n_text_layer: 2, n_head: 4 },
+    whisper_rs::whisper_rs_sys::whisper_ahead { n_text_layer: 2, n_head: 11 },
+    whisper_rs::whisper_rs_sys::whisper_ahead { n_text_layer: 3, n_head: 3 },
+    whisper_rs::whisper_rs_sys::whisper_ahead { n_text_layer: 3, n_head: 6 },
+    whisper_rs::whisper_rs_sys::whisper_ahead { n_text_layer: 3, n_head: 11 },
+    whisper_rs::whisper_rs_sys::whisper_ahead { n_text_layer: 3, n_head: 14 },
+];
+
+/// One decoded BPE piece straight out of whisper, before word merging.
+pub struct TokenPiece {
+    pub text: String,
+    /// Heuristic (signal-energy) timestamps — whisper's default, often
+    /// hundreds of ms off. Kept as the fallback when DTW is unavailable.
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// DTW-aligned time at which the decoder moved *past* this piece
+    /// (≈ the piece's end), when the model's alignment heads are known.
+    pub dtw_end_ms: Option<i64>,
+    pub confidence: f32,
+}
+
+/// Merge whisper's BPE pieces into whole-word tokens.
+///
+/// Whisper emits sub-word *pieces*, not words — "Appfit" arrives as " App" +
+/// "fit", where a leading space marks the piece that starts a new word.
+/// Rendering pieces directly made single words split into separately
+/// clickable/editable fragments in the UI. A merged word keeps its leading
+/// space (the UI joins token texts with no separator), takes its weakest
+/// piece's confidence, and spans from the previous word's end (DTW) or its
+/// first piece's heuristic start (no DTW) to its last piece's end.
+pub fn merge_pieces_into_words(pieces: Vec<TokenPiece>, seg_start_ms: i64) -> Vec<WordToken> {
+    let mut words: Vec<WordToken> = Vec::new();
+    let mut prev_word_end_ms = seg_start_ms;
+    for piece in pieces {
+        let piece_end_ms = piece.dtw_end_ms.unwrap_or(piece.end_ms);
+        let starts_new_word = words.is_empty() || piece.text.starts_with(char::is_whitespace);
+        if starts_new_word {
+            // DTW's per-piece time marks where the alignment moved past the
+            // piece, so a word starts where the previous one ended. Without
+            // DTW, chaining heuristic ends would compound their error —
+            // keep whisper's own heuristic start instead.
+            let start_ms = if piece.dtw_end_ms.is_some() {
+                prev_word_end_ms.min(piece_end_ms)
+            } else {
+                piece.start_ms
+            };
+            words.push(WordToken {
+                text: piece.text,
+                start_ms,
+                end_ms: piece_end_ms,
+                confidence: piece.confidence,
+                uncertain: false,
+            });
+        } else if let Some(word) = words.last_mut() {
+            word.text.push_str(&piece.text);
+            word.end_ms = word.end_ms.max(piece_end_ms);
+            word.confidence = word.confidence.min(piece.confidence);
+        }
+        if let Some(word) = words.last() {
+            prev_word_end_ms = word.end_ms;
+        }
+    }
+    for word in &mut words {
+        word.uncertain = word.confidence < UNCERTAIN_THRESHOLD;
+    }
+    words
+}
 
 /// Called once per completed chunk (see the chunking loop below) with the
 /// *absolute* end timestamp, the fully-tokenized result accumulated so far,
@@ -202,6 +277,27 @@ fn run_once<F: FnMut(i32) + 'static>(
 ) -> Result<TranscriptionResult> {
     let mut ctx_params = WhisperContextParameters::default();
     ctx_params.use_gpu(use_gpu);
+
+    // Token timestamps default to whisper.cpp's signal-energy heuristic,
+    // which routinely lands a word's start hundreds of ms away from the
+    // audio — the "play this word" button playing the wrong slice. DTW
+    // alignment over the decoder's cross-attention (the same approach as
+    // openai-whisper's word_timestamps=True) is far more accurate, but its
+    // alignment heads are model-specific: enable it for the two models
+    // NeemO ships, and let anything else fall back to the heuristic
+    // (t_dtw stays -1, which merge_pieces_into_words treats as no-DTW).
+    let model_name = model_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if model_name.contains("large-v3-turbo") {
+        ctx_params.dtw_parameters(DtwParameters {
+            mode: DtwMode::Custom { aheads: &LARGE_V3_TURBO_AHEADS },
+            ..Default::default()
+        });
+    } else if model_name.contains("large-v3") {
+        ctx_params.dtw_parameters(DtwParameters {
+            mode: DtwMode::ModelPreset { model_preset: DtwModelPreset::LargeV3 },
+            ..Default::default()
+        });
+    }
 
     let ctx = WhisperContext::new_with_params(
         model_path.to_str().ok_or_else(|| anyhow!("Invalid model path"))?,
@@ -350,7 +446,7 @@ fn run_once<F: FnMut(i32) + 'static>(
             }
 
             let num_tokens = state.full_n_tokens(i).map_err(|e| anyhow!("{e}"))?;
-            let mut tokens: Vec<WordToken> = Vec::new();
+            let mut pieces: Vec<TokenPiece> = Vec::new();
 
             for j in 0..num_tokens {
                 let tok_text = state.full_get_token_text(i, j).map_err(|e| anyhow!("{e}"))?;
@@ -361,20 +457,17 @@ fn run_once<F: FnMut(i32) + 'static>(
                     continue;
                 }
 
-                let confidence = tok_data.p;
-                let uncertain = confidence < UNCERTAIN_THRESHOLD;
-                if uncertain {
-                    uncertain_count += 1;
-                }
-
-                tokens.push(WordToken {
+                pieces.push(TokenPiece {
                     text: tok_text,
                     start_ms: chunk_offset_ms + tok_data.t0 * 10,
                     end_ms: chunk_offset_ms + tok_data.t1 * 10,
-                    confidence,
-                    uncertain,
+                    dtw_end_ms: (tok_data.t_dtw >= 0).then(|| chunk_offset_ms + tok_data.t_dtw * 10),
+                    confidence: tok_data.p,
                 });
             }
+
+            let tokens = merge_pieces_into_words(pieces, seg_start);
+            uncertain_count += tokens.iter().filter(|w| w.uncertain).count();
 
             raw_parts.push(seg_text.trim().to_string());
             segments.push(TranscriptSegment {
@@ -418,4 +511,257 @@ fn run_once<F: FnMut(i32) + 'static>(
         uncertain_count,
         omitted_ranges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(text: &str, start: i64, end: i64, dtw: Option<i64>, conf: f32) -> TokenPiece {
+        TokenPiece {
+            text: text.to_string(),
+            start_ms: start,
+            end_ms: end,
+            dtw_end_ms: dtw,
+            confidence: conf,
+        }
+    }
+
+    #[test]
+    fn merges_subword_pieces_into_one_word() {
+        // "Appfit" arrives as " App" + "fit" — must come out as one token.
+        let words = merge_pieces_into_words(
+            vec![
+                piece(" App", 100, 300, Some(350), 0.9),
+                piece("fit", 300, 500, Some(600), 0.8),
+            ],
+            0,
+        );
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, " Appfit");
+        assert_eq!(words[0].start_ms, 0); // previous word end = segment start
+        assert_eq!(words[0].end_ms, 600); // last piece's DTW end
+        assert!((words[0].confidence - 0.8).abs() < 1e-6); // weakest piece
+    }
+
+    #[test]
+    fn leading_space_starts_a_new_word() {
+        let words = merge_pieces_into_words(
+            vec![
+                piece(" hello", 0, 400, Some(450), 0.95),
+                piece(" world", 400, 900, Some(980), 0.9),
+            ],
+            0,
+        );
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, " hello");
+        assert_eq!(words[1].text, " world");
+        // DTW chaining: second word starts where the first ended.
+        assert_eq!(words[1].start_ms, 450);
+        assert_eq!(words[1].end_ms, 980);
+    }
+
+    #[test]
+    fn punctuation_attaches_to_previous_word() {
+        let words = merge_pieces_into_words(
+            vec![
+                piece(" end", 0, 300, Some(320), 0.9),
+                piece(".", 300, 350, Some(360), 0.99),
+            ],
+            0,
+        );
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, " end.");
+        assert_eq!(words[0].end_ms, 360);
+    }
+
+    #[test]
+    fn without_dtw_keeps_heuristic_start() {
+        let words = merge_pieces_into_words(
+            vec![
+                piece(" one", 100, 500, None, 0.9),
+                piece(" two", 700, 1200, None, 0.9),
+            ],
+            0,
+        );
+        assert_eq!(words[0].start_ms, 100);
+        assert_eq!(words[0].end_ms, 500);
+        // No chaining without DTW — heuristic ends overshoot too often.
+        assert_eq!(words[1].start_ms, 700);
+        assert_eq!(words[1].end_ms, 1200);
+    }
+
+    #[test]
+    fn word_start_never_after_its_end() {
+        // Previous word's DTW end overshoots past this word's own end.
+        let words = merge_pieces_into_words(
+            vec![
+                piece(" long", 0, 900, Some(1000), 0.9),
+                piece(" a", 900, 950, Some(950), 0.9),
+            ],
+            0,
+        );
+        assert!(words[1].start_ms <= words[1].end_ms);
+    }
+
+    #[test]
+    fn uncertain_flag_follows_weakest_piece() {
+        let words = merge_pieces_into_words(
+            vec![
+                piece(" App", 0, 300, Some(320), 0.95),
+                piece("fit", 300, 500, Some(520), 0.4),
+                piece(" sure", 500, 800, Some(830), 0.9),
+            ],
+            0,
+        );
+        assert_eq!(words.len(), 2);
+        assert!(words[0].uncertain, "weakest piece 0.4 is below threshold");
+        assert!(!words[1].uncertain);
+    }
+
+    #[test]
+    fn first_word_without_leading_space_still_starts_a_word() {
+        let words = merge_pieces_into_words(vec![piece("Hi", 0, 200, Some(210), 0.9)], 0);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "Hi");
+    }
+
+    /// End-to-end check that "play this word" clips actually land on the
+    /// word: synthesizes known words with macOS `say`, splices them into a
+    /// buffer with exact silence gaps (ground truth), runs the real model,
+    /// and measures each transcribed word's playback slice against where
+    /// the word truly sits.
+    ///
+    /// Run: NEEMO_TEST_WHISPER_MODEL=~/.neemo/models/ggml-large-v3.bin \
+    ///      cargo test word_timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn word_timing_against_synthesized_ground_truth() {
+        const SR: usize = 16_000;
+        let model = std::env::var("NEEMO_TEST_WHISPER_MODEL").unwrap_or_else(|_| {
+            format!(
+                "{}/.neemo/models/ggml-large-v3.bin",
+                std::env::var("HOME").unwrap()
+            )
+        });
+        let model = std::path::PathBuf::from(model);
+        assert!(model.exists(), "whisper model not found at {}", model.display());
+
+        // Alphabetic-only words (whisper writes number words as digits,
+        // which would break text matching below).
+        let words = [
+            "hello", "banana", "garden", "purple", "elephant",
+            "wednesday", "computer", "orange", "mountain", "yesterday",
+        ];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let silence = |ms: usize| vec![0.0f32; ms * SR / 1000];
+        let tight_bounds = |clip: &[f32]| -> (usize, usize) {
+            // 10ms RMS windows; speech = above 5% of the clip's peak.
+            let win = SR / 100;
+            let rms: Vec<f32> = clip
+                .chunks(win)
+                .map(|w| (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt())
+                .collect();
+            let peak = rms.iter().cloned().fold(0.0f32, f32::max);
+            let thr = peak * 0.05;
+            let first = rms.iter().position(|&r| r > thr).unwrap_or(0);
+            let last = rms.iter().rposition(|&r| r > thr).unwrap_or(rms.len() - 1);
+            (first * win, ((last + 1) * win).min(clip.len()))
+        };
+
+        let mut samples: Vec<f32> = silence(1000);
+        let mut truth: Vec<(i64, i64)> = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            let path = tmp.path().join(format!("w{i}.wav"));
+            let status = std::process::Command::new("say")
+                .args(["-o", path.to_str().unwrap(), "--data-format=LEI16@22050", w])
+                .status()
+                .expect("`say` must be runnable (macOS)");
+            assert!(status.success(), "say failed for {w}");
+            let decoded = crate::audio::decode_to_pcm(&path).expect("decode say output");
+            let (s, e) = tight_bounds(&decoded);
+            let start_ms = (samples.len() * 1000 / SR) as i64;
+            samples.extend_from_slice(&decoded[s..e]);
+            let end_ms = (samples.len() * 1000 / SR) as i64;
+            truth.push((start_ms, end_ms));
+            // Word gap comparable to natural speech pauses.
+            samples.extend(silence(300));
+        }
+        samples.extend(silence(500));
+
+        let result = run(
+            &samples,
+            &model,
+            "",
+            Arc::new(AtomicBool::new(false)),
+            0,
+            |_| {},
+            Box::new(|_, _, _| {}),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("transcription failed");
+
+        let normalize =
+            |t: &str| t.chars().filter(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+        let tokens: Vec<&WordToken> = result.segments.iter().flat_map(|s| &s.tokens).collect();
+        println!("\ntranscript: {}", result.raw_text);
+
+        // Two-pointer match of expected words to transcribed tokens (both in
+        // chronological order); whisper occasionally drops or rewrites one.
+        let mut matches: Vec<(usize, &WordToken)> = Vec::new();
+        let mut ti = 0;
+        for (wi, w) in words.iter().enumerate() {
+            while ti < tokens.len() {
+                let tok = tokens[ti];
+                ti += 1;
+                if normalize(&tok.text) == *w {
+                    matches.push((wi, tok));
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches.len() >= 8,
+            "only {}/{} synthesized words found in transcript: {}",
+            matches.len(),
+            words.len(),
+            result.raw_text
+        );
+
+        let mut onset_errs: Vec<i64> = Vec::new();
+        let mut end_errs: Vec<i64> = Vec::new();
+        let mut coverages: Vec<f64> = Vec::new();
+        println!("word          truth(ms)       token(ms)       playback-onset  end-err  coverage");
+        for (wi, tok) in &matches {
+            let (gt_start, gt_end) = truth[*wi];
+            let (ps, pe) = crate::audio::playback_slice_bounds(&samples, tok.start_ms, tok.end_ms);
+            let play_start_ms = (ps * 1000 / SR) as i64;
+            let play_end_ms = (pe * 1000 / SR) as i64;
+            let onset_err = (play_start_ms - gt_start).abs();
+            let end_err = (tok.end_ms - gt_end).abs();
+            let overlap = (play_end_ms.min(gt_end) - play_start_ms.max(gt_start)).max(0);
+            let coverage = overlap as f64 / (gt_end - gt_start).max(1) as f64;
+            println!(
+                "{:<12}  {:>6}–{:<6}  {:>6}–{:<6}  {:>8}  {:>7}  {:>7.2}",
+                words[*wi], gt_start, gt_end, tok.start_ms, tok.end_ms, onset_err, end_err, coverage
+            );
+            onset_errs.push(onset_err);
+            end_errs.push(end_err);
+            coverages.push(coverage);
+        }
+        let mean = |v: &[i64]| v.iter().sum::<i64>() as f64 / v.len().max(1) as f64;
+        let mean_onset = mean(&onset_errs);
+        let mean_end = mean(&end_errs);
+        let mean_cov = coverages.iter().sum::<f64>() / coverages.len().max(1) as f64;
+        println!(
+            "mean playback-onset error {mean_onset:.0}ms, mean end error {mean_end:.0}ms, mean coverage {mean_cov:.2}"
+        );
+
+        // What "the audio matches the word" means in numbers: the clip opens
+        // within a syllable of the word and contains almost all of it.
+        assert!(mean_onset < 250.0, "mean playback onset error {mean_onset:.0}ms too high");
+        assert!(mean_end < 350.0, "mean word-end error {mean_end:.0}ms too high");
+        assert!(mean_cov > 0.9, "mean word coverage {mean_cov:.2} too low");
+    }
 }

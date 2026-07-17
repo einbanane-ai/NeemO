@@ -103,15 +103,28 @@ fn resample(input: Vec<f32>, from_rate: usize, to_rate: usize) -> Result<Vec<f32
 /// for a natural attack, not enough to register as dead air.
 const ONSET_LEAD_MS: usize = 80;
 
-/// Offset (in samples) of the first speech in `samples`, minus a short lead.
+/// A silence run this long between speech is a real inter-word gap, not a
+/// stop consonant's brief closure inside a word.
+const GAP_WINDOWS: usize = 10; // 10 × 10ms
+
+/// After cutting to a post-gap onset, at least this much clip must remain —
+/// otherwise the "gap" was the trailing silence after the target word (the
+/// clip started on the word itself) and cutting would skip the word.
+const MIN_TARGET_WINDOWS: usize = 30; // 300ms
+
+/// Offset (in samples) of the target word's onset in `samples`, minus a
+/// short lead.
 ///
-/// Whisper's word timestamps routinely place start_ms 200ms–1s before the
-/// word is actually spoken (the silent gap before a word gets attributed to
-/// the word itself), so playing the raw [start_ms, end_ms] slice opens with
-/// dead air. Detect the onset by RMS energy over 10ms windows: anything
-/// quieter than 3× the clip's noise floor (or 5% of its peak) is silence.
-/// Returns 0 — no trim — when the clip starts with speech already, or is
-/// silent throughout (nothing to anchor to).
+/// Word spans lean early on purpose: a word's start is where the previous
+/// word ended (DTW alignment), plus playback pads 150ms — so a clip opens
+/// with either dead air or the tail end of the previous word. Detect speech
+/// by RMS energy over 10ms windows (silence = quieter than 3× the clip's
+/// noise floor, or 5% of its peak):
+/// - clip opens silent → trim to the first onset;
+/// - clip opens mid-speech with a real silence gap after it → that opening
+///   is the previous word's tail: trim to the onset after the gap;
+/// - clip opens mid-speech with no gap (fluent speech) → there is no
+///   acoustic boundary to cut at; keep everything.
 fn speech_onset_offset(samples: &[f32], sample_rate: usize) -> usize {
     let win = sample_rate / 100;
     if win == 0 || samples.len() < win {
@@ -131,23 +144,65 @@ fn speech_onset_offset(samples: &[f32], sample_rate: usize) -> usize {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let floor = sorted[sorted.len() / 5];
     let threshold = (floor * 3.0).max(peak * 0.05);
-    let Some(onset_win) = rms.iter().position(|&r| r >= threshold) else {
+    let lead = ONSET_LEAD_MS * sample_rate / 1000;
+
+    let Some(first_speech) = rms.iter().position(|&r| r >= threshold) else {
         // All windows below threshold (uniform level, e.g. wall-to-wall
         // speech pushed the floor up to the peak) — don't trim anything.
         return 0;
     };
-    (onset_win * win).saturating_sub(ONSET_LEAD_MS * sample_rate / 1000)
+    if first_speech > 0 {
+        return (first_speech * win).saturating_sub(lead);
+    }
+
+    // Opens mid-speech: skip the previous word's tail if (and only if) a
+    // genuine gap separates it from enough remaining audio to be the word.
+    let mut i = 0;
+    while i < rms.len() && rms[i] >= threshold {
+        i += 1;
+    }
+    loop {
+        let gap_start = i;
+        while i < rms.len() && rms[i] < threshold {
+            i += 1;
+        }
+        if i >= rms.len() {
+            // Silence to the end — the opening speech was the word itself.
+            return 0;
+        }
+        if i - gap_start >= GAP_WINDOWS {
+            if rms.len() - i < MIN_TARGET_WINDOWS {
+                return 0;
+            }
+            return (i * win).saturating_sub(lead);
+        }
+        // Brief dip (a stop consonant, not a word gap) — skip the following
+        // speech run and keep scanning.
+        while i < rms.len() && rms[i] >= threshold {
+            i += 1;
+        }
+        if i >= rms.len() {
+            return 0;
+        }
+    }
 }
 
-/// Extract a slice of the original 16kHz PCM as a base64-encoded WAV for playback.
-pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> Result<String> {
+/// The sample range playback actually uses for a word span: padded 150ms on
+/// each side, with leading silence trimmed off. Split out from
+/// extract_segment_wav so tests can measure where a clip effectively begins.
+pub fn playback_slice_bounds(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> (usize, usize) {
     let pad_ms = 150i64;
     let start = ((start_ms - pad_ms).max(0) as usize * TARGET_SAMPLE_RATE / 1000)
         .min(samples_16k.len());
     let end = (((end_ms + pad_ms) as usize * TARGET_SAMPLE_RATE / 1000) + 1).min(samples_16k.len());
+    let start = start + speech_onset_offset(&samples_16k[start..end], TARGET_SAMPLE_RATE);
+    (start, end)
+}
 
+/// Extract a slice of the original 16kHz PCM as a base64-encoded WAV for playback.
+pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> Result<String> {
+    let (start, end) = playback_slice_bounds(samples_16k, start_ms, end_ms);
     let slice = &samples_16k[start..end];
-    let slice = &slice[speech_onset_offset(slice, TARGET_SAMPLE_RATE)..];
 
     let mut cursor = std::io::Cursor::new(Vec::new());
     let spec = hound::WavSpec {
@@ -216,5 +271,34 @@ mod tests {
         assert!(speech_onset_offset(&clip, SR) <= clip.len());
         let short = tone(5, 0.3);
         assert_eq!(speech_onset_offset(&short, SR), 0);
+    }
+
+    #[test]
+    fn onset_skips_previous_words_tail_across_a_gap() {
+        // DTW word spans start at the previous word's end, so a padded clip
+        // opens with that word's tail — the onset must jump the gap to the
+        // target word instead of keeping the neighbor's audio.
+        let mut clip = tone(200, 0.3); // previous word's tail
+        clip.extend(noise(300, 0.0005)); // inter-word gap
+        clip.extend(tone(500, 0.3)); // target word
+        clip.extend(vec![0.0; 150 * SR / 1000]); // trailing pad
+        let offset = speech_onset_offset(&clip, SR);
+        let expected = (500 - ONSET_LEAD_MS) * SR / 1000;
+        let tolerance = 30 * SR / 1000;
+        assert!(
+            (offset as i64 - expected as i64).unsigned_abs() as usize <= tolerance,
+            "offset {offset} not within {tolerance} of {expected}"
+        );
+    }
+
+    #[test]
+    fn onset_keeps_clip_that_already_starts_on_the_target_word() {
+        // A span that overshot *into* the word: the first gap found is the
+        // trailing silence, and what follows (a sliver of the next word) is
+        // too short to be the target — cutting would skip the word entirely.
+        let mut clip = tone(400, 0.3); // target word, clip starts inside it
+        clip.extend(noise(300, 0.0005)); // trailing gap
+        clip.extend(tone(120, 0.3)); // sliver of the next word from padding
+        assert_eq!(speech_onset_offset(&clip, SR), 0);
     }
 }
