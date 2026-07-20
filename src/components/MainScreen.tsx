@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import TranscriptView from "./TranscriptView";
 import ProgressBar from "./ProgressBar";
+import { applyTokenEdit, patchCleanedText } from "../lib/transcriptEdit";
 import GlossaryPanel from "./GlossaryPanel";
 import PastConversationsPanel from "./PastConversationsPanel";
 import SpeakerNamingModal from "./SpeakerNamingModal";
@@ -1053,56 +1054,10 @@ export default function MainScreen() {
                 }
                 // Before cleanup this is the only copy of the transcript —
                 // patch it directly so runCleanup() sends the fixed text.
-                setResult((prev) => {
-                  if (!prev) return prev;
-                  const segments = prev.segments.map((seg, si) => {
-                    if (si !== segIdx) return seg;
-                    // tokIdx -1 = a resumed-checkpoint segment with no
-                    // per-word tokens, edited as one block (see
-                    // TranscriptView's segment-coarse handling) — replace
-                    // its text directly rather than indexing into tokens.
-                    if (tokIdx === -1) return { ...seg, text: corrected };
-                    return {
-                      ...seg,
-                      tokens: seg.tokens.map((t, ti) =>
-                        ti !== tokIdx
-                          ? t
-                          : // Tokens are joined with no separator, so a word's
-                            // leading space lives in its text — losing it here
-                            // would glue the correction to the previous word.
-                            { ...t, text: corrected && /^\s/.test(t.text) ? ` ${corrected}` : corrected }
-                      ),
-                    };
-                  });
-                  // Token-less (resumed-prefix) segments carry their text in
-                  // `text`, not `tokens` — fall back to it, otherwise that
-                  // whole prefix silently vanishes from what gets cleaned up.
-                  const raw_text = segments
-                    .map((seg) =>
-                      seg.tokens.length > 0
-                        ? seg.tokens.map((t) => t.text).join("").trim()
-                        : seg.text.trim()
-                    )
-                    .filter(Boolean)
-                    .join(" ");
-                  return { ...prev, segments, raw_text };
-                });
+                setResult((prev) => (prev ? applyTokenEdit(prev, segIdx, tokIdx, corrected) : prev));
                 // If cleanup already ran, also patch its output so the fix
                 // shows immediately without re-running the LLM.
-                setCleaned((prev) =>
-                  prev
-                    ? prev
-                        .replace(
-                          // Merged words can carry punctuation ("Appfit,"),
-                          // which would blow up an unescaped RegExp.
-                          new RegExp(`\\b${original.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi"),
-                          corrected
-                        )
-                        .replace(/[ \t]{2,}/g, " ")
-                        .replace(/\s+([,.;:!?])/g, "$1")
-                        .trim()
-                    : prev
-                );
+                setCleaned((prev) => patchCleanedText(prev, original, corrected));
               }}
             />
           )}

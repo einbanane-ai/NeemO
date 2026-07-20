@@ -4,7 +4,9 @@ import type { TranscriptionResult, TranscriptSegment, WordToken } from "../types
 
 interface Props {
   result: TranscriptionResult;
-  audioPath: string;
+  // Null for saved meetings whose audio file is gone — the transcript is
+  // still editable, playback controls just don't render.
+  audioPath: string | null;
   onTokenEdit: (segIdx: number, tokIdx: number, original: string, corrected: string) => void;
 }
 
@@ -43,8 +45,24 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
   }, [activeKey]);
 
   const activePlaybackRef = useRef<AudioPlayback | null>(null);
+  // Synced playback: which segment is sounding, and the playhead position
+  // in absolute recording time (drives the word highlight).
+  const [playingSeg, setPlayingSeg] = useState<number | null>(null);
+  const [tickMs, setTickMs] = useState<number | null>(null);
+  // Bumping this cancels a play-from-here chain (each loop iteration checks
+  // it still owns the chain).
+  const segChainRef = useRef(0);
+
+  const stopSegmentChain = () => {
+    segChainRef.current++;
+    setPlayingSeg(null);
+    setTickMs(null);
+  };
 
   const playSegment = async (token: WordToken) => {
+    if (!audioPath) return;
+    // A word click takes over from any running play-from-here chain.
+    stopSegmentChain();
     const key = `${token.start_ms}-${token.end_ms}`;
     // Clicking the currently-playing clip's button again stops it —
     // previously there was no way to cut playback off early.
@@ -65,6 +83,37 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
         activePlaybackRef.current = null;
         setPlaying(null);
       }
+    }
+  };
+
+  // Play from this segment onward, highlighting words as the playhead
+  // passes them, continuing segment by segment until stopped or the
+  // transcript ends.
+  const startSegmentPlayback = async (startIdx: number) => {
+    const wasPlayingThis = playingSeg === startIdx;
+    activePlaybackRef.current?.stop();
+    activePlaybackRef.current = null;
+    setPlaying(null);
+    stopSegmentChain();
+    if (wasPlayingThis || !audioPath) return;
+
+    const chain = segChainRef.current;
+    for (let i = startIdx; i < result.segments.length; i++) {
+      if (segChainRef.current !== chain) return;
+      const seg = result.segments[i];
+      setPlayingSeg(i);
+      setTickMs(seg.start_ms);
+      const playback = playAudioSegment(audioPath, seg.start_ms, seg.end_ms, (ms) => {
+        if (segChainRef.current === chain) setTickMs(ms);
+      });
+      activePlaybackRef.current = playback;
+      const reason = await playback.done;
+      if (activePlaybackRef.current === playback) activePlaybackRef.current = null;
+      if (reason === "stopped" || segChainRef.current !== chain) return;
+    }
+    if (segChainRef.current === chain) {
+      setPlayingSeg(null);
+      setTickMs(null);
     }
   };
 
@@ -151,10 +200,34 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
               title="Click to edit this resumed section"
               onClick={() => startEditSegment(seg, si)}
             >
+              {audioPath && (
+                <button
+                  className="seg-play"
+                  title={playingSeg === si ? "Stop playback" : "Play from here"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    startSegmentPlayback(si);
+                  }}
+                >
+                  {playingSeg === si ? "⏸" : "▶"}
+                </button>
+              )}
               {seg.text}{" "}
             </span>
           ) : (
           <span key={si} className="segment">
+            {audioPath && (
+              <button
+                className="seg-play"
+                title={playingSeg === si ? "Stop playback" : "Play from here"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startSegmentPlayback(si);
+                }}
+              >
+                {playingSeg === si ? "⏸" : "▶"}
+              </button>
+            )}
             {seg.tokens.map((tok, ti) => {
               const key = `${si}-${ti}`;
               // A word's leading space lives in its token text (tokens are
@@ -167,10 +240,19 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
                     : corrections[key]
                   : tok.text;
               const corrected = key in corrections;
+              // Follow-along: light the word under the playhead. A word's
+              // span starts at the previous word's end, so the highlight
+              // leads into the word by its leading gap — close enough to
+              // read along.
+              const underPlayhead =
+                playingSeg === si &&
+                tickMs !== null &&
+                tickMs >= tok.start_ms &&
+                tickMs < tok.end_ms;
               return (
                 <span
                   key={ti}
-                  className={`token ${tok.uncertain ? "token-uncertain" : ""} ${corrected ? "token-corrected" : ""}`}
+                  className={`token ${tok.uncertain ? "token-uncertain" : ""} ${corrected ? "token-corrected" : ""} ${underPlayhead ? "token-playing" : ""}`}
                   title={`Confidence: ${(tok.confidence * 100).toFixed(0)}%`}
                   tabIndex={0}
                   onClick={(e) => {
@@ -181,14 +263,16 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
                   {display}
                   {activeKey === key && (
                     <span className="word-popover" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        className="tok-btn"
-                        title={playing === `${tok.start_ms}-${tok.end_ms}` ? "Pause" : "Play this word"}
-                        onClick={() => playSegment(tok)}
-                        disabled={playing !== null && playing !== `${tok.start_ms}-${tok.end_ms}`}
-                      >
-                        {playing === `${tok.start_ms}-${tok.end_ms}` ? "⏸" : "🔊"}
-                      </button>
+                      {audioPath && (
+                        <button
+                          className="tok-btn"
+                          title={playing === `${tok.start_ms}-${tok.end_ms}` ? "Pause" : "Play this word"}
+                          onClick={() => playSegment(tok)}
+                          disabled={playing !== null && playing !== `${tok.start_ms}-${tok.end_ms}`}
+                        >
+                          {playing === `${tok.start_ms}-${tok.end_ms}` ? "⏸" : "🔊"}
+                        </button>
+                      )}
                       <button
                         className="tok-btn"
                         title="Correct this word"
@@ -228,15 +312,17 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
               </p>
             )}
             <div className="correction-row">
-              <button
-                className="btn-ghost small"
-                onClick={() => playSegment(editing.token)}
-                disabled={
-                  playing !== null && playing !== `${editing.token.start_ms}-${editing.token.end_ms}`
-                }
-              >
-                {playing === `${editing.token.start_ms}-${editing.token.end_ms}` ? "⏸ Pause" : "🔊 Play"}
-              </button>
+              {audioPath && (
+                <button
+                  className="btn-ghost small"
+                  onClick={() => playSegment(editing.token)}
+                  disabled={
+                    playing !== null && playing !== `${editing.token.start_ms}-${editing.token.end_ms}`
+                  }
+                >
+                  {playing === `${editing.token.start_ms}-${editing.token.end_ms}` ? "⏸ Pause" : "🔊 Play"}
+                </button>
+              )}
               {editing.tokIdx === -1 ? (
                 <textarea
                   autoFocus

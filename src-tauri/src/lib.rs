@@ -659,29 +659,45 @@ fn merge_speaker_labels(req: MergeSpeakerLabelsRequest) -> String {
 
 // ── Audio segment playback ────────────────────────────────────────────────────
 
+#[derive(Serialize)]
+struct AudioSegmentResponse {
+    b64: String,
+    /// Where the returned clip actually starts in the recording (after
+    /// padding and onset-trim) — lets the frontend map clip playback time
+    /// back to transcript time for follow-along highlighting.
+    clip_start_ms: i64,
+}
+
 #[tauri::command]
 fn get_audio_segment(
     audio_path: String,
     start_ms: i64,
     end_ms: i64,
     state: State<AppState>,
-) -> Result<String, String> {
-    let cache = state.audio_cache.lock().unwrap();
-    let samples = if let Some((cached_path, cached_samples)) = cache.as_ref() {
-        if *cached_path == audio_path {
-            cached_samples.clone()
-        } else {
-            drop(cache);
-            audio::decode_to_pcm(std::path::Path::new(&audio_path))
-                .map_err(|e| e.to_string())?
+) -> Result<AudioSegmentResponse, String> {
+    let cached = {
+        let cache = state.audio_cache.lock().unwrap();
+        cache
+            .as_ref()
+            .and_then(|(p, s)| (*p == audio_path).then(|| s.clone()))
+    };
+    let samples = match cached {
+        Some(s) => s,
+        None => {
+            let s = audio::decode_to_pcm(std::path::Path::new(&audio_path))
+                .map_err(|e| e.to_string())?;
+            // Cache what we just decoded: editing a *saved* meeting plays
+            // word after word from a file the transcription cache no longer
+            // holds, and without this every click re-decoded the entire
+            // recording.
+            *state.audio_cache.lock().unwrap() = Some((audio_path.clone(), s.clone()));
+            s
         }
-    } else {
-        drop(cache);
-        audio::decode_to_pcm(std::path::Path::new(&audio_path))
-            .map_err(|e| e.to_string())?
     };
 
-    audio::extract_segment_wav(&samples, start_ms, end_ms).map_err(|e| e.to_string())
+    let (b64, clip_start_ms) =
+        audio::extract_segment_wav(&samples, start_ms, end_ms).map_err(|e| e.to_string())?;
+    Ok(AudioSegmentResponse { b64, clip_start_ms })
 }
 
 // ── In-app recording ──────────────────────────────────────────────────────────
@@ -954,6 +970,82 @@ fn get_meeting(id: i64, state: State<AppState>) -> Result<database::MeetingRecor
 fn rename_meeting(id: i64, label: String, state: State<AppState>) -> Result<(), String> {
     let db = state.db.lock().unwrap();
     database::rename_meeting(&db, id, &label).map_err(|e| e.to_string())
+}
+
+/// The word-level tokens for a saved meeting, or null for meetings saved
+/// before segments were persisted — the frontend uses that to decide
+/// whether "Edit transcript" is possible.
+#[tauri::command]
+fn get_meeting_segments(
+    id: i64,
+    state: State<AppState>,
+) -> Result<Option<Vec<transcribe::TranscriptSegment>>, String> {
+    let db = state.db.lock().unwrap();
+    let json = database::get_meeting_segments_json(&db, id).map_err(|e| e.to_string())?;
+    Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+}
+
+#[derive(Deserialize)]
+struct UpdateMeetingTextRequest {
+    id: i64,
+    raw_text: String,
+    cleaned_text: String,
+    segments: Vec<transcribe::TranscriptSegment>,
+    word_count: i64,
+    uncertain_count: i64,
+}
+
+/// Persist an edit made to a saved meeting's transcript and re-embed its
+/// search chunks so the fixed wording is findable. Embedding is best-effort
+/// exactly like save_meeting: a failure leaves stale chunks rather than
+/// blocking the edit, and the startup backfill won't touch them (they
+/// exist) — acceptable, the text itself is saved.
+#[tauri::command]
+async fn update_meeting_text(
+    req: UpdateMeetingTextRequest,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = &state.data_dir;
+
+        let segments_json = serde_json::to_string(&req.segments).map_err(|e| e.to_string())?;
+        let confidence_pct = if req.word_count > 0 {
+            100.0 * (1.0 - (req.uncertain_count as f64 / req.word_count as f64))
+        } else {
+            100.0
+        };
+
+        {
+            let db = state.db.lock().unwrap();
+            database::update_meeting_text(
+                &db, req.id, &req.raw_text, &req.cleaned_text, &segments_json,
+                req.word_count, req.uncertain_count, confidence_pct,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let embed_bin = llama_embedding_bin_path(dir);
+        let embed_model = embedding_model_path(dir);
+        if embed_bin.exists() && embed_model.exists() {
+            match embeddings::embed_document(&embed_bin, &embed_model, &req.cleaned_text) {
+                Ok(chunks) => {
+                    let blobs: Vec<(String, Vec<u8>)> = chunks
+                        .into_iter()
+                        .map(|(text, v)| (text, embeddings::serialize_embedding(&v)))
+                        .collect();
+                    let db = state.db.lock().unwrap();
+                    if let Err(e) = database::replace_meeting_chunks(&db, req.id, &blobs) {
+                        eprintln!("update_meeting_text: chunk re-index failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("update_meeting_text: re-embedding failed: {e}"),
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1671,6 +1763,8 @@ pub fn run() {
             save_meeting,
             list_meetings,
             get_meeting,
+            get_meeting_segments,
+            update_meeting_text,
             rename_meeting,
             delete_meeting,
             export_meeting,

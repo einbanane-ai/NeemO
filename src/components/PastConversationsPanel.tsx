@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { MeetingSummary, MeetingRecord, AskResponse, AskHistoryEntry } from "../types";
+import MeetingEditorModal from "./MeetingEditorModal";
+import type { MeetingSummary, MeetingRecord, AskResponse, AskHistoryEntry, TranscriptSegment } from "../types";
 
 export default function PastConversationsPanel() {
   const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
@@ -59,6 +60,24 @@ export default function PastConversationsPanel() {
   };
 
   const copyMeeting = (record: MeetingRecord) => navigator.clipboard.writeText(record.cleaned_text);
+
+  const [editing, setEditing] = useState<{ record: MeetingRecord; segments: TranscriptSegment[] } | null>(null);
+
+  // Word-level editing needs the persisted tokens; meetings saved before
+  // segments were stored can't offer it (re-transcribing the audio can).
+  const startEditMeeting = async (id: number) => {
+    try {
+      const record = expanded[id] ?? (await invoke<MeetingRecord>("get_meeting", { id }));
+      const segments = await invoke<TranscriptSegment[] | null>("get_meeting_segments", { id });
+      if (!segments || segments.length === 0) {
+        setError("This meeting was saved before word-level editing existed — re-transcribe its audio to edit it.");
+        return;
+      }
+      setEditing({ record, segments });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const exportMeeting = async (id: number, format: string) => {
     try {
@@ -283,6 +302,13 @@ export default function PastConversationsPanel() {
               {expanded[m.id] && (
                 <button className="btn-ghost small" onClick={() => copyMeeting(expanded[m.id])}>Copy</button>
               )}
+              <button
+                className="btn-ghost small"
+                onClick={() => startEditMeeting(m.id)}
+                title="Fix misheard words — click any word to hear and correct it"
+              >
+                Edit words
+              </button>
               <select
                 className="export-select"
                 value=""
@@ -303,6 +329,21 @@ export default function PastConversationsPanel() {
           </div>
         ))}
       </div>
+
+      {editing && (
+        <MeetingEditorModal
+          meeting={editing.record}
+          segments={editing.segments}
+          onSaved={() => {
+            load();
+            // Refresh the expanded card so the fixed text shows immediately.
+            invoke<MeetingRecord>("get_meeting", { id: editing.record.id })
+              .then((rec) => setExpanded((prev) => (prev[rec.id] ? { ...prev, [rec.id]: rec } : prev)))
+              .catch(() => {});
+          }}
+          onClose={() => setEditing(null)}
+        />
+      )}
     </div>
   );
 }

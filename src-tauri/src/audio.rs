@@ -199,9 +199,14 @@ pub fn playback_slice_bounds(samples_16k: &[f32], start_ms: i64, end_ms: i64) ->
     (start, end)
 }
 
-/// Extract a slice of the original 16kHz PCM as a base64-encoded WAV for playback.
-pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> Result<String> {
+/// Extract a slice of the original 16kHz PCM as a base64-encoded WAV for
+/// playback, plus where that clip actually begins in the recording (after
+/// padding/onset-trim) — the frontend needs the real offset to map the
+/// clip's playback position back to transcript time for follow-along
+/// highlighting.
+pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> Result<(String, i64)> {
     let (start, end) = playback_slice_bounds(samples_16k, start_ms, end_ms);
+    let clip_start_ms = (start * 1000 / TARGET_SAMPLE_RATE) as i64;
     let slice = &samples_16k[start..end];
 
     let mut cursor = std::io::Cursor::new(Vec::new());
@@ -219,7 +224,7 @@ pub fn extract_segment_wav(samples_16k: &[f32], start_ms: i64, end_ms: i64) -> R
     writer.finalize()?;
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    Ok(STANDARD.encode(cursor.into_inner()))
+    Ok((STANDARD.encode(cursor.into_inner()), clip_start_ms))
 }
 
 #[cfg(test)]

@@ -368,6 +368,30 @@ pub fn get_meeting_segments_json(conn: &Connection, id: i64) -> Result<Option<St
     .map_err(Into::into)
 }
 
+/// Apply a post-save transcript edit: text, tokens, and the counts that
+/// derive from them all change together. Summary/action items are left as
+/// they were — a word fix rarely invalidates them, and regenerating would
+/// cost an LLM run on every edit.
+#[allow(clippy::too_many_arguments)]
+pub fn update_meeting_text(
+    conn: &Connection,
+    id: i64,
+    raw_text: &str,
+    cleaned_text: &str,
+    segments_json: &str,
+    word_count: i64,
+    uncertain_count: i64,
+    confidence_pct: f64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE meetings SET raw_text=?1, cleaned_text=?2, segments_json=?3,
+            word_count=?4, uncertain_count=?5, confidence_pct=?6
+         WHERE id=?7",
+        params![raw_text, cleaned_text, segments_json, word_count, uncertain_count, confidence_pct, id],
+    )?;
+    Ok(())
+}
+
 pub fn delete_meeting(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM meeting_chunks WHERE meeting_id=?1", params![id])?;
     conn.execute("DELETE FROM meetings WHERE id=?1", params![id])?;
