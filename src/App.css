@@ -424,6 +424,11 @@ body {
 .token-uncertain { background: var(--uncertain-low); color: #ff9a9a; }
 .token-corrected { text-decoration: line-through #8892a4; color: var(--text-muted); }
 .token-playing { background: var(--accent); color: #0b0e14; border-radius: 3px; }
+/* The popover for this token is open — it's portaled to the document root
+   and positioned by fixed coordinates (see TranscriptView), so it can land
+   away from the word on small screens; this outline keeps the word it
+   belongs to unambiguous. */
+.token-active { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 3px; }
 
 /* Per-segment "play from here" button, sitting inline with the text. */
 .seg-play {
@@ -441,10 +446,10 @@ body {
 .seg-play:hover { border-color: var(--accent); color: var(--accent); }
 
 .word-popover {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  margin-top: 4px;
+  /* position: fixed, plus top/left, are set inline from the clicked
+     token's screen rect (TranscriptView) — it's portaled to the document
+     root, not a child of the token, so it can't inherit positioning from
+     .token's own layout. */
   display: inline-flex;
   gap: 4px;
   background: var(--surface2);
@@ -452,7 +457,11 @@ body {
   border-radius: 8px;
   padding: 5px;
   box-shadow: 0 6px 16px #00000055;
-  z-index: 20;
+  /* Portaled to document.body (see TranscriptView), so it's a sibling of
+     .correction-overlay rather than nested inside it when opened from the
+     edit-meeting modal — must outrank that overlay's z-index: 100 or the
+     modal intercepts clicks meant for the popover. */
+  z-index: 200;
   white-space: nowrap;
   cursor: default;
 }

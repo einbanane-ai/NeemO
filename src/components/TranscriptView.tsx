@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { playAudioSegment, type AudioPlayback } from "../lib/audio";
 import type { TranscriptionResult, TranscriptSegment, WordToken } from "../types";
 
@@ -16,6 +17,18 @@ interface EditingWord {
   tokIdx: number;
 }
 
+interface ActivePopover {
+  key: string;
+  token: WordToken;
+  segIdx: number;
+  tokIdx: number;
+  // The clicked token's on-screen position at open time, used to place the
+  // popover — it renders in a portal at the document root (position: fixed)
+  // rather than nested inside the token, so a clipped or scrolling ancestor
+  // (the transcript panel, the edit-meeting modal) can never cut it off.
+  rect: DOMRect;
+}
+
 function formatTime(ms: number): string {
   const totalSeconds = Math.floor(ms / 1000);
   const m = Math.floor(totalSeconds / 60);
@@ -28,21 +41,50 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
   const [editing, setEditing] = useState<EditingWord | null>(null);
   const [correction, setCorrection] = useState("");
   const [corrections, setCorrections] = useState<Record<string, string>>({});
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [popover, setPopover] = useState<ActivePopover | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  // Click-away / Escape closes the popover — it's not anchored to a
-  // specific DOM node, just whichever word's key is "active".
+  // Click-away / Escape / scroll closes the popover — it's positioned from
+  // a snapshot rect taken at click time, so if the transcript scrolls
+  // underneath it, closing rather than following avoids it drifting away
+  // from the word it's for. "scroll" doesn't bubble, so this needs the
+  // capture phase to see scrolling on the panel/modal underneath.
   useEffect(() => {
-    if (!activeKey) return;
-    const close = () => setActiveKey(null);
+    if (!popover) return;
+    const close = () => setPopover(null);
     const onKeyDown = (e: KeyboardEvent) => e.key === "Escape" && close();
     window.addEventListener("click", close);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
     };
-  }, [activeKey]);
+  }, [popover]);
+
+  // Clamp the portal-rendered popover inside the viewport once its real
+  // size is known (button count varies with audioPath), flipping above the
+  // word if it would run off the bottom. Runs before paint, so there's no
+  // visible jump from the naive below-word default to the corrected spot.
+  useLayoutEffect(() => {
+    if (!popover || !popoverRef.current) return;
+    const el = popoverRef.current;
+    const margin = 8;
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    let left = popover.rect.left;
+    left = Math.min(left, window.innerWidth - width - margin);
+    left = Math.max(margin, left);
+    let top = popover.rect.bottom + 4;
+    if (top + height > window.innerHeight - margin) {
+      top = popover.rect.top - height - 4;
+    }
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+  }, [popover]);
 
   const activePlaybackRef = useRef<AudioPlayback | null>(null);
   // Synced playback: which segment is sounding, and the playhead position
@@ -120,7 +162,7 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
   const startEdit = (token: WordToken, segIdx: number, tokIdx: number) => {
     setEditing({ token, segIdx, tokIdx });
     setCorrection(token.text.trim());
-    setActiveKey(null);
+    setPopover(null);
   };
 
   // A resumed-from-checkpoint prefix has no per-word tokens (see the
@@ -134,7 +176,7 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
       tokIdx: -1,
     });
     setCorrection(seg.text.trim());
-    setActiveKey(null);
+    setPopover(null);
   };
 
   const applyCorrection = () => {
@@ -152,7 +194,7 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
     const key = `${segIdx}-${tokIdx}`;
     setCorrections((prev) => ({ ...prev, [key]: "" }));
     onTokenEdit(segIdx, tokIdx, token.text.trim(), "");
-    setActiveKey(null);
+    setPopover(null);
   };
 
   return (
@@ -252,43 +294,19 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
               return (
                 <span
                   key={ti}
-                  className={`token ${tok.uncertain ? "token-uncertain" : ""} ${corrected ? "token-corrected" : ""} ${underPlayhead ? "token-playing" : ""}`}
+                  className={`token ${tok.uncertain ? "token-uncertain" : ""} ${corrected ? "token-corrected" : ""} ${underPlayhead ? "token-playing" : ""} ${popover?.key === key ? "token-active" : ""}`}
                   title={`Confidence: ${(tok.confidence * 100).toFixed(0)}%`}
                   tabIndex={0}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setActiveKey((k) => (k === key ? null : key));
+                    if (popover?.key === key) {
+                      setPopover(null);
+                    } else {
+                      setPopover({ key, token: tok, segIdx: si, tokIdx: ti, rect: e.currentTarget.getBoundingClientRect() });
+                    }
                   }}
                 >
                   {display}
-                  {activeKey === key && (
-                    <span className="word-popover" onClick={(e) => e.stopPropagation()}>
-                      {audioPath && (
-                        <button
-                          className="tok-btn"
-                          title={playing === `${tok.start_ms}-${tok.end_ms}` ? "Pause" : "Play this word"}
-                          onClick={() => playSegment(tok)}
-                          disabled={playing !== null && playing !== `${tok.start_ms}-${tok.end_ms}`}
-                        >
-                          {playing === `${tok.start_ms}-${tok.end_ms}` ? "⏸" : "🔊"}
-                        </button>
-                      )}
-                      <button
-                        className="tok-btn"
-                        title="Correct this word"
-                        onClick={() => startEdit(tok, si, ti)}
-                      >
-                        ✎
-                      </button>
-                      <button
-                        className="tok-btn tok-btn-remove"
-                        title="Remove this word"
-                        onClick={() => removeWord(si, ti, tok)}
-                      >
-                        ❌
-                      </button>
-                    </span>
-                  )}
                 </span>
               );
             })}
@@ -296,6 +314,47 @@ export default function TranscriptView({ result, audioPath, onTokenEdit }: Props
           )
         )}
       </div>
+
+      {/* Word popover — portaled to the document root and positioned with
+          `position: fixed` from a rect snapshot, so it always floats above
+          the transcript rather than being clipped or scroll-hidden by the
+          panel/modal it was opened from (see .transcript-view/.editor-body
+          overflow rules). */}
+      {popover &&
+        createPortal(
+          <span
+            ref={popoverRef}
+            className="word-popover"
+            style={{ position: "fixed", top: popover.rect.bottom + 4, left: popover.rect.left }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {audioPath && (
+              <button
+                className="tok-btn"
+                title={playing === `${popover.token.start_ms}-${popover.token.end_ms}` ? "Pause" : "Play this word"}
+                onClick={() => playSegment(popover.token)}
+                disabled={playing !== null && playing !== `${popover.token.start_ms}-${popover.token.end_ms}`}
+              >
+                {playing === `${popover.token.start_ms}-${popover.token.end_ms}` ? "⏸" : "🔊"}
+              </button>
+            )}
+            <button
+              className="tok-btn"
+              title="Correct this word"
+              onClick={() => startEdit(popover.token, popover.segIdx, popover.tokIdx)}
+            >
+              ✎
+            </button>
+            <button
+              className="tok-btn tok-btn-remove"
+              title="Remove this word"
+              onClick={() => removeWord(popover.segIdx, popover.tokIdx, popover.token)}
+            >
+              ❌
+            </button>
+          </span>,
+          document.body
+        )}
 
       {/* Inline correction modal */}
       {editing && (
