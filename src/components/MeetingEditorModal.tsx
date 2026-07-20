@@ -29,6 +29,49 @@ export default function MeetingEditorModal({ meeting, segments, onSaved, onClose
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  // Ordered log of raw-transcript edits made since `cleaned` was last
+  // produced (originally at transcription time, possibly stale by now) —
+  // patchCleanedText below is a best-effort regex swap that can silently
+  // miss a word cleanup reworded, so this drives an explicit re-clean.
+  const [pendingCorrections, setPendingCorrections] = useState<{ original: string; corrected: string }[]>([]);
+  const [recleaning, setRecleaning] = useState(false);
+  const [recleanError, setRecleanError] = useState("");
+
+  const updateCleanedTranscript = async () => {
+    setRecleaning(true);
+    setRecleanError("");
+    try {
+      const uncertainWords = [
+        ...new Set(
+          result.segments
+            .flatMap((s) => s.tokens)
+            .filter((t) => t.uncertain)
+            .map((t) => t.text.trim())
+            .filter(Boolean)
+        ),
+      ];
+      const cleanedText = await invoke<string>("cleanup_text", {
+        req: {
+          // Only used as a checkpoint key if this fails partway — the audio
+          // itself is never touched. Meetings without a stored audio_path
+          // (or whose file is gone) still need a stable key.
+          audio_path: meeting.audio_path ?? `meeting-${meeting.id}`,
+          raw_text: result.raw_text,
+          uncertain_words: uncertainWords,
+          segments: result.segments,
+          uncertain_count: result.uncertain_count,
+          omitted_ranges: [],
+        },
+      });
+      setCleaned(cleanedText);
+      setPendingCorrections([]);
+      setDirty(true);
+    } catch (e) {
+      setRecleanError(String(e));
+    } finally {
+      setRecleaning(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -65,6 +108,33 @@ export default function MeetingEditorModal({ meeting, segments, onSaved, onClose
             Click a word to hear or correct it. Fixes update the cleaned transcript and search too.
           </p>
         </div>
+        {pendingCorrections.length > 0 && (
+          <div className="cleanup-stale-banner">
+            <div>
+              <p>
+                {pendingCorrections.length} correction{pendingCorrections.length === 1 ? "" : "s"} made since
+                this was cleaned up
+              </p>
+              <ul className="cleanup-stale-list">
+                {pendingCorrections.map((c, i) => (
+                  <li key={i} className="cleanup-stale-item">
+                    <strong>{c.original}</strong>{" "}
+                    {c.corrected ? <>→ <strong>{c.corrected}</strong></> : <em>removed</em>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <button
+              className="btn-primary small"
+              onClick={updateCleanedTranscript}
+              disabled={recleaning}
+              title="Re-run cleanup with these corrections"
+            >
+              {recleaning ? "Updating…" : "Update Cleaned Transcript"}
+            </button>
+          </div>
+        )}
+        {recleanError && <p className="form-error">{recleanError}</p>}
         <div className="editor-body">
           <TranscriptView
             result={result}
@@ -75,6 +145,7 @@ export default function MeetingEditorModal({ meeting, segments, onSaved, onClose
               }
               setResult((prev) => applyTokenEdit(prev, segIdx, tokIdx, corrected));
               setCleaned((prev) => patchCleanedText(prev, original, corrected));
+              setPendingCorrections((prev) => [...prev, { original, corrected }]);
               setDirty(true);
             }}
           />

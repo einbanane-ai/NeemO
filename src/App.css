@@ -368,6 +368,38 @@ body {
   color: var(--text);
 }
 
+.cleanup-stale-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  background: #f0a50018;
+  border: 1px solid var(--warn);
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+.cleanup-stale-banner p:first-child { font-weight: 600; color: #f0c060; }
+.cleanup-stale-banner .btn-primary.small { flex-shrink: 0; white-space: nowrap; }
+.cleanup-stale-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.cleanup-stale-item {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 3px 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.cleanup-stale-item strong { color: var(--text); font-weight: 600; }
+.cleanup-stale-item em { font-style: normal; color: var(--danger); }
+
 .omitted-warning {
   margin: 0 14px 14px;
   padding: 10px 14px;

@@ -22,6 +22,13 @@ export default function MainScreen() {
   const [audioPath, setAudioPath] = useState<string | null>(null);
   const [result, setResult] = useState<TranscriptionResult | null>(null);
   const [cleaned, setCleaned] = useState<string>("");
+  // Ordered log of raw-transcript edits made since cleanup last produced
+  // `cleaned` — the naive patchCleanedText regex below keeps the display in
+  // sync for simple word swaps, but it's best-effort (a word cleanup
+  // reworded or dropped won't match), so this tracks what's actually
+  // pending and drives the "Update Cleaned Transcript" banner/button that
+  // re-runs the LLM cleanup on demand instead.
+  const [pendingCorrections, setPendingCorrections] = useState<{ original: string; corrected: string }[]>([]);
   const [error, setError] = useState<string>("");
   // Independent toggles — conversations dock on the left, glossary on the
   // right, and both can be open at once.
@@ -211,6 +218,7 @@ export default function MainScreen() {
     setError("");
     setCleaned("");
     setResult(null);
+    setPendingCorrections([]);
     setCheckpointInfo(null);
     setLiveText("");
     // Mark the run busy before the first await: the previous stage (e.g.
@@ -299,6 +307,7 @@ export default function MainScreen() {
         },
       });
       setCleaned(cleanedText);
+      setPendingCorrections([]);
       setStage("done");
       localStorage.removeItem(LAST_AUDIO_PATH_KEY);
     } catch (e) {
@@ -622,6 +631,7 @@ export default function MainScreen() {
     localStorage.removeItem(LAST_AUDIO_PATH_KEY);
     setCleaned("");
     setResult(null);
+    setPendingCorrections([]);
     setAudioPath(null);
     setCheckpointInfo(null);
     setDiarizeNotice("");
@@ -647,6 +657,7 @@ export default function MainScreen() {
     }
     localStorage.removeItem(LAST_AUDIO_PATH_KEY);
     setResult(null);
+    setPendingCorrections([]);
     setAudioPath(null);
     setCheckpointInfo(null);
     setStage("idle");
@@ -707,6 +718,7 @@ export default function MainScreen() {
         },
       });
       setCleaned(recleaned);
+      setPendingCorrections([]);
       setStage("done");
     } catch (e) {
       setError(String(e));
@@ -996,6 +1008,30 @@ export default function MainScreen() {
             </div>
           )}
 
+          {/* Corrections made to the raw transcript after cleanup already
+              ran — the LLM output above may still say the old wording. */}
+          {stage === "done" && pendingCorrections.length > 0 && (
+            <div className="cleanup-stale-banner">
+              <div>
+                <p>
+                  {pendingCorrections.length} correction{pendingCorrections.length === 1 ? "" : "s"} made since
+                  this was cleaned up
+                </p>
+                <ul className="cleanup-stale-list">
+                  {pendingCorrections.map((c, i) => (
+                    <li key={i} className="cleanup-stale-item">
+                      <strong>{c.original}</strong>{" "}
+                      {c.corrected ? <>→ <strong>{c.corrected}</strong></> : <em>removed</em>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <button className="btn-primary small" onClick={runCleanup} title="Re-run cleanup with these corrections">
+                Update Cleaned Transcript
+              </button>
+            </div>
+          )}
+
           {/* Cleaned output */}
           {cleaned && (
             <div className="cleaned-output">
@@ -1056,8 +1092,12 @@ export default function MainScreen() {
                 // patch it directly so runCleanup() sends the fixed text.
                 setResult((prev) => (prev ? applyTokenEdit(prev, segIdx, tokIdx, corrected) : prev));
                 // If cleanup already ran, also patch its output so the fix
-                // shows immediately without re-running the LLM.
+                // shows immediately without re-running the LLM — best
+                // effort, since cleanup may have reworded or dropped the
+                // phrase entirely, so also log it for the "Update Cleaned
+                // Transcript" banner below in case a real re-clean is needed.
                 setCleaned((prev) => patchCleanedText(prev, original, corrected));
+                setPendingCorrections((prev) => [...prev, { original, corrected }]);
               }}
             />
           )}
