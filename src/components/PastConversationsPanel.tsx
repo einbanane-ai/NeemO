@@ -16,6 +16,7 @@ export default function PastConversationsPanel() {
   const [askResult, setAskResult] = useState<AskResponse | null>(null);
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [exportNote, setExportNote] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<AskHistoryEntry[]>([]);
   const itemRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -59,9 +60,11 @@ export default function PastConversationsPanel() {
 
   const copyMeeting = (record: MeetingRecord) => navigator.clipboard.writeText(record.cleaned_text);
 
-  const exportMeeting = async (id: number) => {
+  const exportMeeting = async (id: number, format: string) => {
     try {
-      await invoke<string>("export_meeting_txt", { id });
+      const path = await invoke<string>("export_meeting", { id, format });
+      setExportNote(`Saved ${path.split(/[\\/]/).pop()} to Desktop/NeemO Transcripts`);
+      setTimeout(() => setExportNote(""), 5000);
     } catch (e) {
       setError(String(e));
     }
@@ -203,6 +206,7 @@ export default function PastConversationsPanel() {
       )}
 
       {error && <p className="form-error">{error}</p>}
+      {exportNote && <p className="drop-sub">{exportNote}</p>}
 
       {askResult && (
         <div className="ask-answer">
@@ -279,7 +283,20 @@ export default function PastConversationsPanel() {
               {expanded[m.id] && (
                 <button className="btn-ghost small" onClick={() => copyMeeting(expanded[m.id])}>Copy</button>
               )}
-              <button className="btn-ghost small" onClick={() => exportMeeting(m.id)}>Export .txt</button>
+              <select
+                className="export-select"
+                value=""
+                onChange={(e) => e.target.value && exportMeeting(m.id, e.target.value)}
+                title="Export to Desktop/NeemO Transcripts"
+              >
+                <option value="" disabled>
+                  Export…
+                </option>
+                <option value="txt">Plain text (.txt)</option>
+                <option value="md">Markdown (.md)</option>
+                <option value="srt">Subtitles (.srt)</option>
+                <option value="vtt">Subtitles (.vtt)</option>
+              </select>
               <button className="btn-ghost small" onClick={() => startRename(m)}>Rename</button>
               <button className="btn-danger small" onClick={() => removeMeeting(m.id)}>✕</button>
             </div>

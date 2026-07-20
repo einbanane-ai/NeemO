@@ -117,6 +117,49 @@ pub struct TokenPiece {
     pub confidence: f32,
 }
 
+/// Snap a decode-chunk boundary to the quietest 200ms in the last few
+/// seconds before it.
+///
+/// Fixed 30-second cuts land mid-word often enough to garble the word on
+/// both sides of every boundary (whisper gets no cross-chunk context — see
+/// the chunking rationale in run_once). Cutting at the lowest-energy point
+/// in the final 5s window instead lands in an inter-word pause when one
+/// exists, and in continuous speech picks the least-destructive spot —
+/// never worse than the blind fixed cut. Deterministic for a given sample
+/// slice, so checkpoint resume recomputes identical boundaries.
+fn snap_chunk_boundary(samples: &[f32], chunk_start: usize, ideal_end: usize) -> usize {
+    const QUIET_WIN_MS: usize = 200;
+    const SEARCH_BACK_MS: usize = 5000;
+    const STEP_MS: usize = 50;
+    let sr = SAMPLE_RATE_HZ as usize;
+    let win = QUIET_WIN_MS * sr / 1000;
+
+    if ideal_end >= samples.len() {
+        // Final partial chunk — nothing after it to protect.
+        return samples.len();
+    }
+    let lo = ideal_end
+        .saturating_sub(SEARCH_BACK_MS * sr / 1000)
+        .max(chunk_start + win);
+    if ideal_end <= lo + win {
+        return ideal_end;
+    }
+
+    let step = STEP_MS * sr / 1000;
+    let mut best_pos = ideal_end;
+    let mut best_energy = f32::MAX;
+    let mut pos = lo;
+    while pos + win <= ideal_end {
+        let energy: f32 = samples[pos..pos + win].iter().map(|s| s * s).sum();
+        if energy < best_energy {
+            best_energy = energy;
+            best_pos = pos + win / 2;
+        }
+        pos += step;
+    }
+    best_pos
+}
+
 /// Merge whisper's BPE pieces into whole-word tokens.
 ///
 /// Whisper emits sub-word *pieces*, not words — "Appfit" arrives as " App" +
@@ -392,7 +435,8 @@ fn run_once<F: FnMut(i32) + 'static>(
     let mut chunk_start_sample = 0usize;
     let mut is_first_chunk = true;
     while chunk_start_sample < samples.len() {
-        let chunk_end_sample = (chunk_start_sample + chunk_samples).min(samples.len());
+        let chunk_end_sample =
+            snap_chunk_boundary(samples, chunk_start_sample, chunk_start_sample + chunk_samples);
         let chunk = &samples[chunk_start_sample..chunk_end_sample];
         let chunk_offset_ms = time_offset_ms + (chunk_start_sample as i64 * 1000 / SAMPLE_RATE_HZ);
         current_chunk_offset_ms.store(chunk_offset_ms, Ordering::Relaxed);
@@ -626,6 +670,54 @@ mod tests {
         assert_eq!(words[0].text, "Hi");
     }
 
+    const SR: usize = 16_000;
+
+    fn tone_ms(ms: usize, amp: f32) -> Vec<f32> {
+        (0..ms * SR / 1000)
+            .map(|i| amp * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / SR as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn boundary_snaps_into_a_silence_gap() {
+        // 40s of speech with one 400ms silence at 27.0–27.4s: the 30s cut
+        // must move into that gap.
+        let mut samples = tone_ms(27_000, 0.3);
+        samples.extend(vec![0.0f32; 400 * SR / 1000]);
+        samples.extend(tone_ms(13_000, 0.3));
+        let cut = snap_chunk_boundary(&samples, 0, 30 * SR);
+        let gap = (27_000 * SR / 1000, 27_400 * SR / 1000);
+        assert!(
+            cut >= gap.0 && cut <= gap.1,
+            "cut {cut} not inside gap {gap:?}"
+        );
+    }
+
+    #[test]
+    fn boundary_stays_put_in_continuous_speech_range() {
+        // No silence anywhere: the cut may move but only within the search
+        // window, and never past the ideal end.
+        let samples = tone_ms(40_000, 0.3);
+        let ideal = 30 * SR;
+        let cut = snap_chunk_boundary(&samples, 0, ideal);
+        assert!(cut <= ideal && cut >= ideal - 5 * SR, "cut {cut}");
+    }
+
+    #[test]
+    fn boundary_clamps_final_chunk_to_len() {
+        let samples = tone_ms(10_000, 0.3);
+        assert_eq!(snap_chunk_boundary(&samples, 0, 30 * SR), samples.len());
+    }
+
+    #[test]
+    fn boundary_always_advances() {
+        // Pathological tiny remainder: the cut must always move forward
+        // from chunk_start or the decode loop would spin forever.
+        let samples = vec![0.0f32; 31 * SR];
+        let cut = snap_chunk_boundary(&samples, 0, 30 * SR);
+        assert!(cut > SR, "cut {cut} barely advanced");
+    }
+
     /// End-to-end check that "play this word" clips actually land on the
     /// word: synthesizes known words with macOS `say`, splices them into a
     /// buffer with exact silence gaps (ground truth), runs the real model,
@@ -648,10 +740,16 @@ mod tests {
         assert!(model.exists(), "whisper model not found at {}", model.display());
 
         // Alphabetic-only words (whisper writes number words as digits,
-        // which would break text matching below).
+        // which would break text matching below), all distinct so the
+        // hallucination repeat-collapse never triggers. Enough of them that
+        // the audio crosses a 30s chunk boundary, exercising boundary
+        // snapping and cross-chunk timestamp offsets.
         let words = [
             "hello", "banana", "garden", "purple", "elephant",
             "wednesday", "computer", "orange", "mountain", "yesterday",
+            "telephone", "umbrella", "hospital", "triangle", "bicycle",
+            "chocolate", "window", "doctor", "january", "harbor",
+            "pencil", "stadium",
         ];
 
         let tmp = tempfile::tempdir().unwrap();
@@ -685,10 +783,15 @@ mod tests {
             samples.extend_from_slice(&decoded[s..e]);
             let end_ms = (samples.len() * 1000 / SR) as i64;
             truth.push((start_ms, end_ms));
-            // Word gap comparable to natural speech pauses.
-            samples.extend(silence(300));
+            // Generous gaps push total length past one 30s decode chunk.
+            samples.extend(silence(1000));
         }
         samples.extend(silence(500));
+        assert!(
+            samples.len() > 30 * SR,
+            "test audio must cross a chunk boundary ({} samples)",
+            samples.len()
+        );
 
         let result = run(
             &samples,
@@ -722,7 +825,7 @@ mod tests {
             }
         }
         assert!(
-            matches.len() >= 8,
+            matches.len() >= words.len() - 3,
             "only {}/{} synthesized words found in transcript: {}",
             matches.len(),
             words.len(),

@@ -96,6 +96,12 @@ pub fn open(db_path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS dismissed_recordings (
             audio_path   TEXT PRIMARY KEY,
             dismissed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS corrections (
+            original   TEXT PRIMARY KEY,
+            corrected  TEXT NOT NULL,
+            times      INTEGER NOT NULL DEFAULT 1,
+            last_used  TEXT NOT NULL
         );",
     )?;
     migrate(&conn)?;
@@ -116,6 +122,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     if !cols.iter().any(|c| c == "action_items") {
         conn.execute("ALTER TABLE meetings ADD COLUMN action_items TEXT", [])?;
+    }
+    // Timestamped segments (JSON) — saved so SRT/VTT/timestamped exports
+    // work on meetings, not just live transcripts. Meetings saved before
+    // this column simply export without timestamps.
+    if !cols.iter().any(|c| c == "segments_json") {
+        conn.execute("ALTER TABLE meetings ADD COLUMN segments_json TEXT", [])?;
     }
 
     let checkpoint_cols: Vec<String> = conn
@@ -178,12 +190,70 @@ pub fn delete_entry(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// A word the user fixed in the transcript editor. Keyed on the misheard
+/// form so repeat corrections bump a counter instead of piling up rows —
+/// the counter decides which learned terms earn a slot in the whisper
+/// prompt when there are more than fit.
+pub fn record_correction(conn: &Connection, original: &str, corrected: &str) -> Result<()> {
+    let original = original.trim().to_lowercase();
+    let corrected = corrected.trim();
+    // Skip only true no-ops. A pure-casing fix ("kubernetes" → "Kubernetes")
+    // still teaches the prompt the proper spelling, so it counts.
+    if original.is_empty()
+        || corrected.is_empty()
+        || !corrected.chars().any(|c| c.is_alphanumeric())
+        || original == corrected
+    {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default();
+    conn.execute(
+        "INSERT INTO corrections (original, corrected, times, last_used) VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(original) DO UPDATE SET
+            corrected=excluded.corrected,
+            times=times+1,
+            last_used=excluded.last_used",
+        params![original, corrected, now],
+    )?;
+    Ok(())
+}
+
+/// The most-corrected terms, most frequent first — the vocabulary whisper
+/// keeps getting wrong and should be primed with.
+pub fn list_correction_terms(conn: &Connection, limit: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT corrected FROM corrections ORDER BY times DESC, last_used DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+/// Whisper's initial prompt is capped around 224 tokens — keep the primed
+/// vocabulary well under that so nothing gets silently truncated.
+const MAX_PROMPT_TERMS: usize = 40;
+
 pub fn build_whisper_prompt(conn: &Connection) -> Result<String> {
-    let entries = list_entries(conn)?;
-    if entries.is_empty() {
+    // Glossary terms first (explicitly curated), then learned corrections —
+    // words the user has actually had to fix — until the cap.
+    let mut terms: Vec<String> = list_entries(conn)?.iter().map(|e| e.term.clone()).collect();
+    for learned in list_correction_terms(conn, MAX_PROMPT_TERMS as i64)? {
+        if terms.len() >= MAX_PROMPT_TERMS {
+            break;
+        }
+        if !terms.iter().any(|t| t.eq_ignore_ascii_case(&learned)) {
+            terms.push(learned);
+        }
+    }
+    terms.truncate(MAX_PROMPT_TERMS);
+    if terms.is_empty() {
         return Ok(String::new());
     }
-    let terms: Vec<String> = entries.iter().map(|e| e.term.clone()).collect();
     Ok(format!(
         "Business transcription. Known terms and names: {}.",
         terms.join(", ")
@@ -276,6 +346,26 @@ pub fn get_meeting(conn: &Connection, id: i64) -> Result<MeetingRecord> {
 pub fn rename_meeting(conn: &Connection, id: i64, label: &str) -> Result<()> {
     conn.execute("UPDATE meetings SET label=?1 WHERE id=?2", params![label, id])?;
     Ok(())
+}
+
+/// Timestamped segments are stored separately from the MeetingRecord the UI
+/// lists (they can be hundreds of KB) — written once at save, read only by
+/// the timestamped exports.
+pub fn set_meeting_segments(conn: &Connection, id: i64, segments_json: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE meetings SET segments_json=?1 WHERE id=?2",
+        params![segments_json, id],
+    )?;
+    Ok(())
+}
+
+pub fn get_meeting_segments_json(conn: &Connection, id: i64) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT segments_json FROM meetings WHERE id=?1",
+        params![id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .map_err(Into::into)
 }
 
 pub fn delete_meeting(conn: &Connection, id: i64) -> Result<()> {
@@ -527,4 +617,63 @@ pub fn build_llm_glossary(conn: &Connection) -> Result<String> {
         })
         .collect();
     Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db(name: &str) -> Connection {
+        let dir = std::env::temp_dir().join(format!("neemo_db_test_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        std::fs::remove_file(&path).ok();
+        open(&path).unwrap()
+    }
+
+    #[test]
+    fn corrections_upsert_and_rank_by_frequency() {
+        let db = test_db("corr");
+        record_correction(&db, " Appfit", "APFIT").unwrap();
+        record_correction(&db, "appfit,", "APFIT").unwrap(); // same word, other casing/punct? original differs → separate row
+        record_correction(&db, " Appfit", "APFIT").unwrap(); // bump the first
+        record_correction(&db, "kubernetes", "Kubernetes").unwrap(); // real casing fix keeps
+        record_correction(&db, "same", "same").unwrap(); // no-op: nothing learned
+        record_correction(&db, "junk", "???").unwrap(); // no alphanumeric → ignored
+
+        let terms = list_correction_terms(&db, 10).unwrap();
+        assert!(terms.contains(&"APFIT".to_string()));
+        assert!(terms.contains(&"Kubernetes".to_string()));
+        assert!(!terms.contains(&"same".to_string()));
+        assert!(!terms.contains(&"???".to_string()));
+        // Most-corrected first.
+        assert_eq!(terms[0], "APFIT");
+    }
+
+    #[test]
+    fn whisper_prompt_merges_glossary_and_learned_terms() {
+        let db = test_db("prompt");
+        assert_eq!(build_whisper_prompt(&db).unwrap(), "");
+
+        add_entry(&db, "NeemO", "the app", None).unwrap();
+        record_correction(&db, "appfit", "APFIT").unwrap();
+        record_correction(&db, "neemo", "NeemO").unwrap(); // dup of glossary term → not repeated
+
+        let prompt = build_whisper_prompt(&db).unwrap();
+        assert!(prompt.contains("NeemO"), "{prompt}");
+        assert!(prompt.contains("APFIT"), "{prompt}");
+        assert_eq!(prompt.matches("NeemO").count(), 1, "{prompt}");
+    }
+
+    #[test]
+    fn meeting_segments_roundtrip() {
+        let db = test_db("segs");
+        let rec = save_meeting(&db, "m", "2026-07-19T00:00:00Z", None, "raw", "clean", 0, 1, 100.0, None, None).unwrap();
+        assert_eq!(get_meeting_segments_json(&db, rec.id).unwrap(), None);
+        set_meeting_segments(&db, rec.id, "[{\"start_ms\":0}]").unwrap();
+        assert_eq!(
+            get_meeting_segments_json(&db, rec.id).unwrap().as_deref(),
+            Some("[{\"start_ms\":0}]")
+        );
+    }
 }

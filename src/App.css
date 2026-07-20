@@ -626,6 +626,18 @@ button { cursor: pointer; font-family: inherit; }
 }
 .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
 
+/* Export format picker, styled to sit among the small ghost buttons. */
+.export-select {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.export-select:hover { border-color: var(--accent); color: var(--accent); }
+
 .btn-danger {
   background: none;
   border: 1px solid transparent;

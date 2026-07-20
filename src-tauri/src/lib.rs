@@ -164,6 +164,36 @@ async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, String
     Ok(path.map(|p| p.to_string()))
 }
 
+/// Multi-select variant: picking several files starts a batch queue in the
+/// frontend (first file transcribes now, the rest wait their turn).
+#[tauri::command]
+async fn pick_audio_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let paths = app
+        .dialog()
+        .file()
+        .add_filter("Audio", &["mp3", "m4a", "wav", "ogg", "flac", "aac", "mp4"])
+        .blocking_pick_files();
+    Ok(paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect())
+}
+
+/// macOS notification via osascript — no extra plugin, no signing
+/// requirements, works offline. Best-effort: a user who disabled
+/// notifications just doesn't see it.
+#[tauri::command]
+fn notify_user(title: String, body: String) {
+    // {:?} produces double-quoted, escaped strings AppleScript accepts.
+    let script = format!("display notification {body:?} with title {title:?}");
+    std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .spawn()
+        .ok();
+}
+
 // ── Transcription ─────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -783,6 +813,16 @@ fn delete_glossary_entry(id: i64, state: State<AppState>) -> Result<(), String> 
     database::delete_entry(&db, id).map_err(|e| e.to_string())
 }
 
+/// Every word fix in the transcript editor feeds the learning loop: the
+/// corrected form is folded into future whisper prompts (see
+/// database::build_whisper_prompt), so vocabulary the user keeps having to
+/// fix stops being misheard.
+#[tauri::command]
+fn record_correction(original: String, corrected: String, state: State<AppState>) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    database::record_correction(&db, &original, &corrected).map_err(|e| e.to_string())
+}
+
 // ── Meetings CRUD + export ────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -799,6 +839,11 @@ struct SaveMeetingRequest {
     // no summary, like when llama isn't set up.
     #[serde(default)]
     skip_summary: bool,
+    // Timestamped segments from the live result, persisted so SRT/VTT and
+    // timestamped-Markdown exports work on saved meetings. Optional: old
+    // frontends (and coarse resumed transcripts) simply save without them.
+    #[serde(default)]
+    segments: Option<serde_json::Value>,
 }
 
 #[tauri::command]
@@ -866,6 +911,14 @@ async fn save_meeting(
             summary.as_deref(), action_items.as_deref(),
         ).map_err(|e| e.to_string())?;
 
+        if let Some(segments) = &req.segments {
+            if let Ok(json) = serde_json::to_string(segments) {
+                if let Err(e) = database::set_meeting_segments(&db, record.id, &json) {
+                    eprintln!("save_meeting: failed to store segments (timestamped exports unavailable): {e}");
+                }
+            }
+        }
+
         if !chunk_embeddings.is_empty() {
             if let Err(e) = database::replace_meeting_chunks(&db, record.id, &chunk_embeddings) {
                 eprintln!("save_meeting: failed to store search chunks: {e}");
@@ -917,11 +970,127 @@ fn sanitize_filename(s: &str) -> String {
         .to_string()
 }
 
+fn format_clock_time(ms: i64, ms_separator: char) -> String {
+    let ms = ms.max(0);
+    format!(
+        "{:02}:{:02}:{:02}{}{:03}",
+        ms / 3_600_000,
+        (ms / 60_000) % 60,
+        (ms / 1000) % 60,
+        ms_separator,
+        ms % 1000
+    )
+}
+
+/// Cue list shared by the SRT and VTT builders: (start_ms, end_ms, text) per
+/// non-empty segment.
+fn subtitle_cues(segments: &[transcribe::TranscriptSegment]) -> Vec<(i64, i64, String)> {
+    segments
+        .iter()
+        .filter_map(|s| {
+            let text = s.text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some((s.start_ms, s.end_ms.max(s.start_ms + 1), text.to_string()))
+            }
+        })
+        .collect()
+}
+
+fn build_srt(segments: &[transcribe::TranscriptSegment]) -> String {
+    subtitle_cues(segments)
+        .iter()
+        .enumerate()
+        .map(|(i, (start, end, text))| {
+            format!(
+                "{}\n{} --> {}\n{}\n",
+                i + 1,
+                format_clock_time(*start, ','),
+                format_clock_time(*end, ','),
+                text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_vtt(segments: &[transcribe::TranscriptSegment]) -> String {
+    let cues = subtitle_cues(segments)
+        .iter()
+        .map(|(start, end, text)| {
+            format!(
+                "{} --> {}\n{}\n",
+                format_clock_time(*start, '.'),
+                format_clock_time(*end, '.'),
+                text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("WEBVTT\n\n{cues}")
+}
+
+fn build_markdown(
+    meeting: &database::MeetingRecord,
+    segments: Option<&[transcribe::TranscriptSegment]>,
+) -> String {
+    let mut out = format!(
+        "# {}\n\n*{}* — {} words, {:.0}% confidence\n",
+        meeting.label, meeting.created_at, meeting.word_count, meeting.confidence_pct
+    );
+    if let Some(summary) = meeting.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("\n## Summary\n\n{}\n", summary.trim()));
+    }
+    if let Some(items) = meeting.action_items.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("\n## Action Items\n\n{}\n", items.trim()));
+    }
+    out.push_str(&format!("\n## Transcript\n\n{}\n", meeting.cleaned_text.trim()));
+    if let Some(segments) = segments {
+        let lines: Vec<String> = segments
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .map(|s| {
+                let secs = (s.start_ms.max(0)) / 1000;
+                format!("- **[{}:{:02}]** {}", secs / 60, secs % 60, s.text.trim())
+            })
+            .collect();
+        if !lines.is_empty() {
+            out.push_str(&format!("\n## Timestamped (raw)\n\n{}\n", lines.join("\n")));
+        }
+    }
+    out
+}
+
 #[tauri::command]
-fn export_meeting_txt(id: i64, state: State<AppState>) -> Result<String, String> {
+fn export_meeting(id: i64, format: String, state: State<AppState>) -> Result<String, String> {
     let db = state.db.lock().unwrap();
     let meeting = database::get_meeting(&db, id).map_err(|e| e.to_string())?;
+    let segments_json = database::get_meeting_segments_json(&db, id).map_err(|e| e.to_string())?;
     drop(db);
+
+    let segments: Option<Vec<transcribe::TranscriptSegment>> =
+        segments_json.and_then(|j| serde_json::from_str(&j).ok());
+
+    let (extension, content) = match format.as_str() {
+        "txt" => ("txt", meeting.cleaned_text.clone()),
+        "md" => ("md", build_markdown(&meeting, segments.as_deref())),
+        "srt" | "vtt" => {
+            let Some(segments) = segments.as_deref().filter(|s| !s.is_empty()) else {
+                return Err(
+                    "This meeting has no timestamp data (it was saved before timestamped \
+                     exports existed) — re-transcribe the audio to export subtitles."
+                        .into(),
+                );
+            };
+            if format == "srt" {
+                ("srt", build_srt(segments))
+            } else {
+                ("vtt", build_vtt(segments))
+            }
+        }
+        other => return Err(format!("Unknown export format: {other}")),
+    };
 
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
     let dir = PathBuf::from(home).join("Desktop").join("NeemO Transcripts");
@@ -930,15 +1099,21 @@ fn export_meeting_txt(id: i64, state: State<AppState>) -> Result<String, String>
     let safe_label = sanitize_filename(&meeting.label);
     let date_part = meeting.created_at.split('T').next().unwrap_or(&meeting.created_at);
 
-    let mut path = dir.join(format!("{safe_label} - {date_part}.txt"));
+    let mut path = dir.join(format!("{safe_label} - {date_part}.{extension}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("{safe_label} - {date_part} ({n}).txt"));
+        path = dir.join(format!("{safe_label} - {date_part} ({n}).{extension}"));
         n += 1;
     }
 
-    std::fs::write(&path, &meeting.cleaned_text).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &content).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+// Kept for compatibility with any older frontend build: plain-text export.
+#[tauri::command]
+fn export_meeting_txt(id: i64, state: State<AppState>) -> Result<String, String> {
+    export_meeting(id, "txt".into(), state)
 }
 
 // ── Knowledge-base Q&A (semantic search + LLM answer) ─────────────────────────
@@ -1490,11 +1665,15 @@ pub fn run() {
             add_glossary_entry,
             update_glossary_entry,
             delete_glossary_entry,
+            record_correction,
+            pick_audio_files,
+            notify_user,
             save_meeting,
             list_meetings,
             get_meeting,
             rename_meeting,
             delete_meeting,
+            export_meeting,
             export_meeting_txt,
             ask_knowledge_base,
             list_ask_history,
@@ -1698,5 +1877,68 @@ mod lexical_bonus_tests {
         assert!(crate::extract_key_lines("Brayden?", "No names in this text at all.").is_empty());
         let many = "Braden did a thing. ".repeat(10);
         assert!(crate::extract_key_lines("Brayden?", &many).len() <= 3);
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use crate::transcribe::TranscriptSegment;
+
+    fn seg(text: &str, start_ms: i64, end_ms: i64) -> TranscriptSegment {
+        TranscriptSegment { text: text.into(), start_ms, end_ms, tokens: Vec::new() }
+    }
+
+    #[test]
+    fn srt_numbers_cues_and_uses_comma_millis() {
+        let srt = crate::build_srt(&[
+            seg(" Hello there.", 0, 1500),
+            seg("", 1500, 1600), // empty segments are dropped, numbering stays dense
+            seg(" Second line.", 61_020, 63_500),
+        ]);
+        let expected = "1\n00:00:00,000 --> 00:00:01,500\nHello there.\n\n\
+                        2\n00:01:01,020 --> 00:01:03,500\nSecond line.\n";
+        assert_eq!(srt, expected);
+    }
+
+    #[test]
+    fn vtt_has_header_and_dot_millis() {
+        let vtt = crate::build_vtt(&[seg(" Hi.", 500, 2000)]);
+        assert!(vtt.starts_with("WEBVTT\n\n"), "{vtt}");
+        assert!(vtt.contains("00:00:00.500 --> 00:00:02.000\nHi.\n"), "{vtt}");
+    }
+
+    #[test]
+    fn degenerate_cue_times_are_repaired() {
+        // end <= start (possible on coarse resumed segments) must still
+        // produce a valid, non-zero-length cue.
+        let srt = crate::build_srt(&[seg(" x", 1000, 1000)]);
+        assert!(srt.contains("00:00:01,000 --> 00:00:01,001"), "{srt}");
+    }
+
+    #[test]
+    fn markdown_includes_sections_only_when_present() {
+        let mut meeting = crate::database::MeetingRecord {
+            id: 1,
+            label: "Standup".into(),
+            created_at: "2026-07-19T10:00:00Z".into(),
+            audio_path: None,
+            raw_text: "raw".into(),
+            cleaned_text: "The cleaned text.".into(),
+            uncertain_count: 0,
+            word_count: 3,
+            confidence_pct: 98.0,
+            summary: None,
+            action_items: None,
+        };
+        let md = crate::build_markdown(&meeting, None);
+        assert!(md.starts_with("# Standup\n"), "{md}");
+        assert!(md.contains("## Transcript\n\nThe cleaned text."), "{md}");
+        assert!(!md.contains("## Summary"), "{md}");
+        assert!(!md.contains("## Timestamped"), "{md}");
+
+        meeting.summary = Some("Short summary.".into());
+        let md = crate::build_markdown(&meeting, Some(&[seg(" Hello.", 65_000, 66_000)]));
+        assert!(md.contains("## Summary\n\nShort summary."), "{md}");
+        assert!(md.contains("- **[1:05]** Hello."), "{md}");
     }
 }

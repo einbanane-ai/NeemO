@@ -50,6 +50,20 @@ export default function MainScreen() {
   const [showScrollHint, setShowScrollHint] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedItem[]>([]);
   const [autoSaving, setAutoSaving] = useState(false);
+  // Batch queue: files waiting their turn. batchTotal > 0 means batch mode
+  // — the pipeline runs unattended (raw transcripts auto-confirm into
+  // cleanup, finished files are saved) until every file, including the
+  // last (whose queue is already empty), is done. All three are state, not
+  // refs: the state machine below re-evaluates on every change, and a ref
+  // flipping wouldn't wake it (that exact stall happened with a ref guard).
+  const [queue, setQueue] = useState<string[]>([]);
+  const [batchTotal, setBatchTotal] = useState(0);
+  const [advancing, setAdvancing] = useState(false);
+  // Mirrors for the mount-once drop handler's closure.
+  const batchTotalRef = useRef(0);
+  useEffect(() => {
+    batchTotalRef.current = batchTotal;
+  }, [batchTotal]);
 
   // Live snapshot for prepareForNewWork, which runs inside drop/click
   // handlers whose closures may hold stale state.
@@ -172,7 +186,7 @@ export default function MainScreen() {
           // interleaved state updates used to bleed into each other.
           if (canDropRef.current) {
             const paths = (event.payload as { type: "drop"; paths: string[] }).paths;
-            if (paths && paths.length > 0) switchToFile(paths[0]);
+            if (paths && paths.length > 0) enqueueFiles(paths);
           }
         }
       })
@@ -182,8 +196,9 @@ export default function MainScreen() {
 
   const handlePickFile = async () => {
     try {
-      const path = await invoke<string | null>("pick_audio_file");
-      if (path) switchToFile(path);
+      // Multi-select: picking several files starts a batch.
+      const paths = await invoke<string[]>("pick_audio_files");
+      enqueueFiles(paths);
     } catch (e) {
       setError(String(e));
       setStage("error");
@@ -197,6 +212,11 @@ export default function MainScreen() {
     setResult(null);
     setCheckpointInfo(null);
     setLiveText("");
+    // Mark the run busy before the first await: the previous stage (e.g.
+    // "done" while batch-switching files) must never be observable during
+    // the checkpoint fetch, or the batch state machine mistakes the gap
+    // for a finished file.
+    setStage("transcribing");
     localStorage.setItem(LAST_AUDIO_PATH_KEY, path);
     localStorage.removeItem(DISMISSED_AUDIO_PATH_KEY);
 
@@ -302,6 +322,9 @@ export default function MainScreen() {
   }, [runCleanupInner]);
 
   const stopTranscription = async () => {
+    // Stop is user intervention — the batch shouldn't march on past it.
+    setQueue([]);
+    setBatchTotal(0);
     stoppedRef.current = true;
     setStopping(true);
     try {
@@ -321,11 +344,16 @@ export default function MainScreen() {
     refreshUnfinished();
   }, [refreshUnfinished, stage, audioPath, checkpointInfo]);
 
+  const notify = (title: string, body: string) =>
+    invoke("notify_user", { title, body }).catch(() => {});
+
   // The user can start a new transcription at any stage without losing the
   // current one: a running whisper/cleanup pass is stopped (its chunk
   // checkpoint stays in the DB and shows under "Unfinished transcriptions"),
   // and a finished-but-unsaved transcript is auto-saved as a meeting first.
-  const prepareForNewWork = async () => {
+  // `fullSave` keeps the LLM summary in that save — used by the batch queue,
+  // where nobody is waiting on the switch.
+  const prepareForNewWork = async (opts?: { fullSave?: boolean }) => {
     const busy =
       workRef.current.stage === "transcribing" || workRef.current.stage === "cleaning";
     if (busy) {
@@ -367,7 +395,8 @@ export default function MainScreen() {
           cleaned_text: (curStage === "done" && curCleaned) || cur.raw_text,
           uncertain_count: cur.uncertain_count,
           word_count: totalWords,
-          skip_summary: true,
+          skip_summary: !opts?.fullSave,
+          segments: cur.segments,
         },
       });
       if (curPath) {
@@ -380,9 +409,9 @@ export default function MainScreen() {
     }
   };
 
-  const switchToFile = async (path: string) => {
+  const switchToFile = async (path: string, opts?: { fullSave?: boolean }) => {
     try {
-      await prepareForNewWork();
+      await prepareForNewWork(opts);
     } catch (e) {
       // Auto-save failed — keep the current transcript on screen rather
       // than losing it to the switch.
@@ -397,6 +426,71 @@ export default function MainScreen() {
     await invoke("dismiss_recording", { audioPath: path }).catch(() => {});
     refreshUnfinished();
   };
+
+  // Entry point for dropped/picked files. One file behaves as before; more
+  // than one starts (or extends) a batch.
+  const enqueueFiles = (paths: string[]) => {
+    if (paths.length === 0) return;
+    if (batchTotalRef.current > 0) {
+      // A batch is already running — extend it instead of interrupting the
+      // file currently being processed.
+      setBatchTotal((t) => t + paths.length);
+      setQueue((q) => [...q, ...paths]);
+      return;
+    }
+    if (paths.length > 1) {
+      setBatchTotal(paths.length);
+      setQueue(paths.slice(1));
+    }
+    switchToFile(paths[0]);
+  };
+
+  // Batch state machine. In batch mode every stage transition is handled
+  // unattended: a raw transcript is confirmed straight into cleanup, a
+  // finished (or failed) file is saved, and the next file starts — until
+  // the last file (whose queue is already empty) is saved too.
+  useEffect(() => {
+    if (batchTotal === 0 || advancing) return;
+    if (stage === "reviewing") {
+      setAdvancing(true);
+      runCleanup().finally(() => setAdvancing(false));
+    } else if (stage === "done" || stage === "error") {
+      setAdvancing(true);
+      if (queue.length > 0) {
+        const [next, ...rest] = queue;
+        setQueue(rest);
+        // Full save: nobody is waiting mid-batch, so keep the LLM summary.
+        switchToFile(next, { fullSave: true }).finally(() => setAdvancing(false));
+      } else {
+        // Last file of the batch — save it like its siblings, then report.
+        prepareForNewWork({ fullSave: true })
+          .then(() =>
+            notify(
+              "NeemO",
+              `Batch complete — ${batchTotal} file${batchTotal === 1 ? "" : "s"} transcribed and saved.`
+            )
+          )
+          .catch(() =>
+            notify(
+              "NeemO",
+              "Batch finished, but the last transcript couldn't be auto-saved — it's still on screen."
+            )
+          )
+          .finally(() => {
+            setBatchTotal(0);
+            setAdvancing(false);
+          });
+      }
+    }
+  }, [stage, queue, batchTotal, advancing, runCleanup]);
+
+  // A lone (non-batch) transcription finishing while the window is in the
+  // background otherwise completes silently.
+  useEffect(() => {
+    if (stage === "reviewing" && batchTotalRef.current === 0 && !document.hasFocus()) {
+      notify("NeemO", "Transcript ready for review.");
+    }
+  }, [stage]);
 
   const isProcessing = stage === "transcribing" || stage === "cleaning";
   // Drops are allowed even mid-run now — switchToFile stops the current run
@@ -474,6 +568,8 @@ export default function MainScreen() {
           cleaned_text: cleaned || result.raw_text,
           uncertain_count: result.uncertain_count,
           word_count: totalWords,
+          // Timestamps travel with the meeting so SRT/VTT export works.
+          segments: result.segments,
         },
       });
       setShowSaveModal(false);
@@ -737,6 +833,30 @@ export default function MainScreen() {
             </div>
           )}
 
+          {queue.length > 0 && (
+            <div className="resume-banner">
+              <div>
+                <p>
+                  Batch queue — {queue.length} file{queue.length === 1 ? "" : "s"} waiting
+                </p>
+                <p className="drop-sub">
+                  Each file is transcribed, cleaned up, and saved automatically. Next:{" "}
+                  {queue[0].split(/[\\/]/).pop()}
+                </p>
+              </div>
+              <button
+                className="btn-ghost small"
+                onClick={() => {
+                  setQueue([]);
+                  setBatchTotal(0);
+                }}
+                title="Stop after the current file; queued files are not transcribed"
+              >
+                Cancel queue
+              </button>
+            </div>
+          )}
+
           {/* Drop zone */}
           <div
             className={`drop-zone ${isProcessing ? "processing" : ""} ${dragOver ? "drag-over" : ""} ${recording ? "recording" : ""}`}
@@ -759,8 +879,10 @@ export default function MainScreen() {
             {!recording && stage === "idle" && (
               <>
                 <div className="drop-icon">🎙</div>
-                <p>Drop an audio file here or click to browse</p>
-                <p className="drop-sub">Supports m4a, mp3, wav, ogg, flac</p>
+                <p>Drop audio files here or click to browse</p>
+                <p className="drop-sub">
+                  Supports m4a, mp3, wav, ogg, flac — multiple files queue up as a batch
+                </p>
                 <button
                   className="btn-ghost small"
                   style={{ marginTop: 14 }}
@@ -924,6 +1046,11 @@ export default function MainScreen() {
               result={result}
               audioPath={audioPath!}
               onTokenEdit={(segIdx, tokIdx, original, corrected) => {
+                // Feed the learning loop: corrected vocabulary primes future
+                // whisper prompts so the same word stops being misheard.
+                if (original && corrected) {
+                  invoke("record_correction", { original, corrected }).catch(() => {});
+                }
                 // Before cleanup this is the only copy of the transcript —
                 // patch it directly so runCleanup() sends the fixed text.
                 setResult((prev) => {
