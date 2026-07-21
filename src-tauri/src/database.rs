@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -188,6 +188,33 @@ pub fn update_entry(conn: &Connection, id: i64, term: &str, expansion: &str, not
 pub fn delete_entry(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM glossary WHERE id=?1", params![id])?;
     Ok(())
+}
+
+/// Insert-or-update by term (case-insensitive) — bulk import re-runs should
+/// refresh an existing term's expansion/notes rather than pile up
+/// duplicates every time the user re-uploads a refined list. There's no
+/// UNIQUE constraint on `term` to drive a SQL upsert (glossary predates
+/// this need and entries are otherwise free-form), so this looks the row
+/// up first. Returns true if an existing entry was updated, false if a new
+/// one was inserted.
+pub fn upsert_entry(conn: &Connection, term: &str, expansion: &str, notes: Option<&str>) -> Result<bool> {
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM glossary WHERE term = ?1 COLLATE NOCASE LIMIT 1",
+            params![term],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing_id {
+        Some(id) => {
+            update_entry(conn, id, term, expansion, notes)?;
+            Ok(true)
+        }
+        None => {
+            add_entry(conn, term, expansion, notes)?;
+            Ok(false)
+        }
+    }
 }
 
 /// A word the user fixed in the transcript editor. Keyed on the misheard
@@ -653,6 +680,22 @@ mod tests {
         let path = dir.join("t.db");
         std::fs::remove_file(&path).ok();
         open(&path).unwrap()
+    }
+
+    #[test]
+    fn upsert_entry_inserts_new_and_updates_existing_case_insensitively() {
+        let db = test_db("glossary_upsert");
+        let updated_first = upsert_entry(&db, "TacFi", "TacFi", Some("fintech product")).unwrap();
+        assert!(!updated_first, "first upsert of a new term should insert");
+
+        // Re-importing the same term with different casing and a refined
+        // note should update the existing row, not create a second one.
+        let updated_second = upsert_entry(&db, "tacfi", "TacFi", Some("core product, often misheard")).unwrap();
+        assert!(updated_second, "re-import of an existing term (any case) should update");
+
+        let entries = list_entries(&db).unwrap();
+        assert_eq!(entries.len(), 1, "should still be exactly one row, not a duplicate");
+        assert_eq!(entries[0].notes.as_deref(), Some("core product, often misheard"));
     }
 
     #[test]

@@ -652,12 +652,49 @@ body {
   justify-content: space-between;
   gap: 8px;
 }
-.entry-content { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.entry-content { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; flex: 1; min-width: 0; }
+.entry-chevron { color: var(--text-muted); font-size: 11px; width: 10px; flex-shrink: 0; }
 .entry-term { font-weight: 700; color: var(--accent); }
 .entry-arrow { color: var(--text-muted); }
 .entry-expansion { color: var(--text); }
 .entry-notes { color: var(--text-muted); font-size: 12px; }
 .entry-actions { display: flex; gap: 4px; flex-shrink: 0; }
+
+/* ── Glossary "Import from AI" modal ─────── */
+.import-prompt-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  margin: 10px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.import-prompt-text {
+  white-space: pre-wrap;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  max-height: 160px;
+  overflow-y: auto;
+  margin: 0;
+}
+.import-prompt-box .btn-primary.small { align-self: flex-start; }
+.import-textarea {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: var(--text);
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+  resize: vertical;
+  margin-bottom: 8px;
+}
+.import-textarea:focus { outline: none; border-color: var(--accent); }
 
 /* ── Buttons ─────────────────────────────── */
 button { cursor: pointer; font-family: inherit; }

@@ -3,6 +3,7 @@ mod cleanup;
 mod database;
 mod diarize;
 mod embeddings;
+mod glossary_import;
 mod llm;
 mod summarize;
 mod sysinfo;
@@ -11,7 +12,7 @@ mod transcribe;
 use database::GlossaryEntry;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
 use transcribe::TranscriptionResult;
@@ -179,6 +180,26 @@ async fn pick_audio_files(app: tauri::AppHandle) -> Result<Vec<String>, String> 
         .into_iter()
         .map(|p| p.to_string())
         .collect())
+}
+
+/// For the glossary's "Import from AI" flow: lets the user pick the
+/// Markdown file their cloud AI produced and hands back its text directly,
+/// so the frontend doesn't need a second round-trip to read it.
+#[tauri::command]
+async fn pick_and_read_markdown(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let path = app
+        .dialog()
+        .file()
+        .add_filter("Markdown", &["md", "markdown", "txt"])
+        .blocking_pick_file();
+    match path {
+        Some(p) => {
+            let path_buf = p.into_path().map_err(|e| e.to_string())?;
+            std::fs::read_to_string(&path_buf).map(Some).map_err(|e| e.to_string())
+        }
+        None => Ok(None),
+    }
 }
 
 /// macOS notification via osascript — no extra plugin, no signing
@@ -829,6 +850,33 @@ fn delete_glossary_entry(id: i64, state: State<AppState>) -> Result<(), String> 
     database::delete_entry(&db, id).map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct ImportGlossaryResponse {
+    added: usize,
+    updated: usize,
+    skipped: usize,
+}
+
+/// Bulk-populate the glossary from a Markdown table — the format the
+/// "Import from AI" prompt template asks an external cloud LLM to produce.
+/// Upserts by term (see database::upsert_entry) so re-importing a refined
+/// list updates existing rows instead of duplicating them.
+#[tauri::command]
+fn import_glossary_markdown(markdown: String, state: State<AppState>) -> Result<ImportGlossaryResponse, String> {
+    let (parsed, skipped) = glossary_import::parse_markdown_table(&markdown);
+    let db = state.db.lock().unwrap();
+    let mut added = 0;
+    let mut updated = 0;
+    for entry in &parsed {
+        match database::upsert_entry(&db, &entry.term, &entry.expansion, entry.notes.as_deref()) {
+            Ok(true) => updated += 1,
+            Ok(false) => added += 1,
+            Err(e) => eprintln!("import_glossary_markdown: failed to upsert '{}': {e}", entry.term),
+        }
+    }
+    Ok(ImportGlossaryResponse { added, updated, skipped })
+}
+
 /// Every word fix in the transcript editor feeds the learning loop: the
 /// corrected form is folded into future whisper prompts (see
 /// database::build_whisper_prompt), so vocabulary the user keeps having to
@@ -908,7 +956,51 @@ async fn save_meeting(
                 percent: 50,
                 message: "Generating summary…".into(),
             }).ok();
-            match summarize::run(&req.cleaned_text, &llama_bin, &llama_model, state.llama_pid.clone()) {
+            let app_for_phase = app.clone();
+            let app_for_token = app.clone();
+            // A single uncapped completion over the whole transcript can take
+            // a genuinely long time (especially CPU-only) with no natural
+            // midpoint to report — without this, the UI showed one static
+            // message for the entire duration, indistinguishable from a
+            // stalled/hung process. Token counts trickle in as the reply
+            // streams, so surface those directly instead of a silent wait.
+            // Throttled — the underlying reads land in small (~64 byte)
+            // chunks, and emitting an event for every one would be excessive.
+            let chars_seen = Arc::new(AtomicUsize::new(0));
+            let chars_seen_for_token = chars_seen.clone();
+            let last_emit = Arc::new(Mutex::new(std::time::Instant::now()));
+            let last_emit_for_token = last_emit.clone();
+            match summarize::run(
+                &req.cleaned_text,
+                &llama_bin,
+                &llama_model,
+                state.llama_pid.clone(),
+                move |chunk| {
+                    let total = chars_seen_for_token.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                    let mut last = last_emit_for_token.lock().unwrap();
+                    if last.elapsed() >= std::time::Duration::from_millis(700) {
+                        *last = std::time::Instant::now();
+                        app_for_token.emit("save-progress", ProgressEvent {
+                            stage: "summarizing".into(),
+                            percent: 60,
+                            message: format!("Writing summary… ({total} characters so far)"),
+                        }).ok();
+                    }
+                },
+                move |phase| {
+                    let message = match phase {
+                        "loading" => "Loading model for summary…",
+                        "processing" => "Reading transcript for summary…",
+                        "generating" => "Writing summary…",
+                        _ => "Generating summary…",
+                    };
+                    app_for_phase.emit("save-progress", ProgressEvent {
+                        stage: "summarizing".into(),
+                        percent: 55,
+                        message: message.into(),
+                    }).ok();
+                },
+            ) {
                 Ok((s, a)) => (Some(s), Some(a)),
                 Err(e) => {
                     eprintln!("save_meeting: summary generation failed: {e}");
@@ -1757,6 +1849,8 @@ pub fn run() {
             add_glossary_entry,
             update_glossary_entry,
             delete_glossary_entry,
+            import_glossary_markdown,
+            pick_and_read_markdown,
             record_correction,
             pick_audio_files,
             notify_user,
