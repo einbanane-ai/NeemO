@@ -22,6 +22,25 @@ const OOM_RETRY_THRESHOLD: usize = 5;
 const GPU_RETRY_ATTEMPTS: usize = 2;
 const GPU_RETRY_DELAY_MS: u64 = 2000;
 
+// A completion call is documented as "best-effort, never block a save" at
+// every call site (cleanup, summary, KB answers) — but nothing previously
+// enforced that if the subprocess genuinely stalled (a Metal retry loop not
+// matching the specific OOM stderr signature above, or any other stuck
+// state), the blocking stdout read in run_once would just wait forever,
+// silently breaking that guarantee. Generous enough that a legitimately
+// slow CPU-only run generating up to max_tokens is very unlikely to trip
+// it; overridable so a test can verify the kill actually happens without
+// waiting 8 minutes.
+const DEFAULT_COMPLETION_TIMEOUT_SECS: u64 = 480;
+
+fn completion_timeout() -> std::time::Duration {
+    let secs = std::env::var("NEEMO_TEST_LLM_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_COMPLETION_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
 #[derive(Clone, Copy)]
 pub struct CompletionOptions {
     pub context_size: usize,
@@ -111,6 +130,36 @@ fn run_once(
     let stderr = child.stderr.take().unwrap();
     let oom_hit = Arc::new(AtomicBool::new(false));
     let oom_hit_watcher = oom_hit.clone();
+
+    // Timeout watchdog: kills the subprocess if it's still running once the
+    // deadline passes, so the blocking stdout read below can never wait
+    // forever regardless of cause. Checks a shared "finished" flag right
+    // before killing rather than firing unconditionally after a long sleep
+    // — a long-dead PID can theoretically be reused by the OS for something
+    // else in the meantime, and this keeps that race window a poll interval
+    // wide instead of the whole timeout duration.
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_watcher = timed_out.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_watcher = finished.clone();
+    let timeout = completion_timeout();
+    let timeout_thread = std::thread::spawn(move || {
+        let step = std::time::Duration::from_millis(200);
+        let mut waited = std::time::Duration::ZERO;
+        while waited < timeout {
+            if finished_watcher.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(step);
+            waited += step;
+        }
+        if !finished_watcher.load(Ordering::Relaxed) {
+            timed_out_watcher.store(true, Ordering::Relaxed);
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+    });
     // Kept so a silent/empty-output failure can report *why* (e.g. llama.cpp's
     // own "prompt is too long (N tokens, max M)") instead of just the exit
     // status, which was all we used to surface.
@@ -173,9 +222,18 @@ fn run_once(
         }
     }
 
+    finished.store(true, Ordering::Relaxed);
     *pid_store.lock().unwrap() = None;
     let exit_status = child.wait().ok();
     stderr_thread.join().ok();
+    timeout_thread.join().ok();
+
+    if timed_out.load(Ordering::Relaxed) {
+        return Ok(RunOutcome::Failed(format!(
+            "timed out after {}s with no result — the process was killed",
+            timeout.as_secs()
+        )));
+    }
 
     if oom_hit.load(Ordering::Relaxed) {
         return Ok(RunOutcome::Failed("GPU out-of-memory signature detected".to_string()));
@@ -273,5 +331,84 @@ pub fn complete(
         RunOutcome::Failed(reason2) => Err(anyhow!(
             "needs-restart: llama-completion failed on both GPU ({last_gpu_reason}) and CPU ({reason2}). This usually clears up after restarting NeemO."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in for llama-completion that ignores every argument and just
+    /// sleeps, deliberately never writing to stdout — reproduces the exact
+    /// "genuinely stuck subprocess" shape (see the timeout watchdog above)
+    /// without needing a real hang in a real model. Uses `exec` rather than
+    /// a plain `sleep 100` line: the latter runs sleep as a *child* of the
+    /// shell, which inherits (and holds open) the piped stdout fd — SIGKILL
+    /// on the shell then leaves that orphaned child running for its full
+    /// duration, still holding the pipe open, and the test would spend that
+    /// whole time blocked regardless of whether the watchdog worked. `exec`
+    /// replaces the shell's process image in place (same pid, no fork), so
+    /// killing that one process actually closes the pipe immediately.
+    fn fake_hanging_binary(dir: &std::path::Path) -> std::path::PathBuf {
+        let script_path = dir.join("fake_llama_hangs.sh");
+        let mut f = std::fs::File::create(&script_path).unwrap();
+        writeln!(f, "#!/bin/sh").unwrap();
+        writeln!(f, "exec sleep 100").unwrap();
+        drop(f);
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script_path
+    }
+
+    #[test]
+    fn run_once_kills_a_hung_subprocess_after_the_timeout() {
+        // Regression test for the bug this fixes: summary generation (and
+        // any other completion call) is documented everywhere as
+        // "best-effort, never blocks a save" — but before the watchdog, a
+        // subprocess that never produced output would leave run_once's
+        // blocking stdout read waiting forever, silently violating that.
+        // NEEMO_TEST_LLM_TIMEOUT_SECS overrides the real ~8-minute deadline
+        // down to something a test can actually wait out.
+        std::env::set_var("NEEMO_TEST_LLM_TIMEOUT_SECS", "1");
+        let tmp = std::env::temp_dir().join(format!("neemo_llm_timeout_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bin = fake_hanging_binary(&tmp);
+
+        let pid_store = Arc::new(Mutex::new(None));
+        let start = std::time::Instant::now();
+        let outcome = run_once(
+            &bin,
+            std::path::Path::new("/dev/null"),
+            "system",
+            "user",
+            "0",
+            CompletionOptions::default(),
+            &pid_store,
+            &|_| {},
+            &|_| {},
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        std::env::remove_var("NEEMO_TEST_LLM_TIMEOUT_SECS");
+        std::fs::remove_dir_all(&tmp).ok();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "expected the timeout watchdog to kill the hung process quickly, took {elapsed:?} instead"
+        );
+        match outcome {
+            RunOutcome::Failed(reason) => {
+                assert!(reason.contains("timed out"), "unexpected failure reason: {reason}")
+            }
+            RunOutcome::Completed(_) => {
+                panic!("expected the hung process to be killed and reported as failed, not completed")
+            }
+        }
+        assert!(
+            pid_store.lock().unwrap().is_none(),
+            "pid_store should be cleared once the (killed) process is reaped"
+        );
     }
 }
